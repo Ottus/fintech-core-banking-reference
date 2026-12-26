@@ -26,6 +26,7 @@ public class NipSettlementPoller {
     private static final Logger log = LoggerFactory.getLogger(NipSettlementPoller.class);
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
     private static final int BATCH_SIZE = 50;
+    private static final int MAX_TSQ_ATTEMPTS = 20;
     private static final long BASE_BACKOFF_MILLIS = 2_000L;
     private static final int MAX_BACKOFF_SHIFT = 6;
 
@@ -129,12 +130,27 @@ public class NipSettlementPoller {
                         "{\"transferId\":\"" + tx.getTransferId() + "\"}"));
             }
             case TIMEOUT -> {
-                long backoffMs = BASE_BACKOFF_MILLIS * (1L << Math.min(nextAttempt, MAX_BACKOFF_SHIFT));
-                long jitterMs = SECURE_RANDOM.nextLong(100L, 1000L);
-                tx.setStatus(NipTransactionStatus.PENDING_RECONCILIATION);
-                tx.setNextTsqAt(now.plusMillis(backoffMs + jitterMs));
-                tx.setLastError(truncate(result.message(), 255));
-                nipTransactionRepository.save(tx);
+                if (nextAttempt >= MAX_TSQ_ATTEMPTS) {
+                    // Stop unbounded polling and escalate for manual operations reconciliation.
+                    tx.setStatus(NipTransactionStatus.PENDING_RECONCILIATION);
+                    tx.setNextTsqAt(null);
+                    tx.setLastError(truncate("TSQ retry cap reached (" + MAX_TSQ_ATTEMPTS + "): " + result.message(), 255));
+                    nipTransactionRepository.save(tx);
+                    log.error("NIP TSQ exhausted max attempts transferId={} attempts={} — escalated for manual review",
+                            PiiMasker.sanitizeLog(tx.getTransferId().toString()),
+                            nextAttempt);
+                    eventPublisher.publishEvent(new PaymentAuditEvent(
+                            "SYSTEM",
+                            "NIP_TSQ_ESCALATED_MANUAL_REVIEW",
+                            "{\"transferId\":\"" + tx.getTransferId() + "\",\"attempts\":" + nextAttempt + "}"));
+                } else {
+                    long backoffMs = BASE_BACKOFF_MILLIS * (1L << Math.min(nextAttempt, MAX_BACKOFF_SHIFT));
+                    long jitterMs = SECURE_RANDOM.nextLong(100L, 1000L);
+                    tx.setStatus(NipTransactionStatus.PENDING_RECONCILIATION);
+                    tx.setNextTsqAt(now.plusMillis(backoffMs + jitterMs));
+                    tx.setLastError(truncate(result.message(), 255));
+                    nipTransactionRepository.save(tx);
+                }
             }
         }
     }

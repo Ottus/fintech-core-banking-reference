@@ -81,12 +81,7 @@ public class NipOutboundListener {
     private boolean ensurePendingRecord(OutboundTransferRequestedEvent event) {
         Optional<NipTransactionEntity> existing = nipTransactionRepository.findByTransferIdForUpdate(event.transferId());
         if (existing.isPresent()) {
-            NipTransactionEntity tx = existing.get();
-            if (tx.getStatus() == NipTransactionStatus.PENDING) {
-                tx.setNextTsqAt(Instant.now().plusSeconds(IN_FLIGHT_TSQ_GRACE_SECONDS));
-                nipTransactionRepository.save(tx);
-                return true;
-            }
+            // Ambiguous crash/retry: NEVER re-dispatch an outbound NIP debit; let TSQ reconcile instead.
             return false;
         }
 
@@ -110,8 +105,8 @@ public class NipOutboundListener {
             nipTransactionRepository.saveAndFlush(entity);
             return true;
         } catch (DataIntegrityViolationException ex) {
-            Optional<NipTransactionEntity> raced = nipTransactionRepository.findByTransferId(event.transferId());
-            return raced.isPresent() && raced.get().getStatus() == NipTransactionStatus.PENDING;
+            // Winning thread already inserted the PENDING record and owns the single outbound dispatch.
+            return false;
         }
     }
 
