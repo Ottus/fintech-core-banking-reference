@@ -1,0 +1,143 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-fintech_core}
+      POSTGRES_USER: ${POSTGRES_USER:-flyway_migrator}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local_migrator_secret_change_me}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-flyway_migrator} -d ${POSTGRES_DB:-fintech_core}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    networks:
+      - banking_net
+
+  flyway:
+    image: flyway/flyway:12-alpine
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./src/main/resources/db/migration:/flyway/sql:ro
+    command:
+      - "-url=jdbc:postgresql://postgres:5432/${POSTGRES_DB:-fintech_core}"
+      - "-user=${POSTGRES_USER:-flyway_migrator}"
+      - "-password=${POSTGRES_PASSWORD:-local_migrator_secret_change_me}"
+      - "-placeholders.app_runtime_password=${APP_RUNTIME_PASSWORD:-local_runtime_secret_change_me}"
+      - "-validateOnMigrate=true"
+      - "-cleanDisabled=true"
+      - "migrate"
+    networks:
+      - banking_net
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command:
+      - "redis-server"
+      - "--maxmemory-policy"
+      - "noeviction"
+      - "--appendonly"
+      - "yes"
+      - "--requirepass"
+      - "${REDIS_PASSWORD:-local_redis_secret_change_me}"
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=${REDIS_PASSWORD:-local_redis_secret_change_me} redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - banking_net
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-fintech_mq}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-local_rabbitmq_secret_change_me}
+    ports:
+      - "127.0.0.1:5672:5672"
+      - "127.0.0.1:15672:15672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+    networks:
+      - banking_net
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: fintech-core-banking:local
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    tmpfs:
+      - "/tmp:rw,noexec,nosuid,size=64m"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      flyway:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8081:8081"
+    environment:
+      SPRING_PROFILES_ACTIVE: prod
+      DB_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-fintech_core}
+      DB_RUNTIME_USER: app_runtime_role
+      DB_RUNTIME_PASSWORD: ${APP_RUNTIME_PASSWORD:-local_runtime_secret_change_me}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-local_redis_secret_change_me}
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      RABBITMQ_USER: ${RABBITMQ_USER:-fintech_mq}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-local_rabbitmq_secret_change_me}
+      JWT_KEY_ID: ${JWT_KEY_ID:-fintech-core-k1}
+      JWT_PRIVATE_KEY_PEM: ${JWT_PRIVATE_KEY_PEM:-}
+      JWT_PUBLIC_KEY_PEM: ${JWT_PUBLIC_KEY_PEM:-}
+      NIN_HMAC_SECRET: ${NIN_HMAC_SECRET:-}
+      NIP_WEBHOOK_SECRET: ${NIP_WEBHOOK_SECRET:-local_nip_webhook_secret_change_me}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8081/actuator/health | grep -q '\"UP\"' || exit 1"]
+      interval: 10s
+      timeout: 3s
+      start_period: 30s
+      retries: 5
+    networks:
+      - banking_net
+
+volumes:
+  postgres_data:
+  redis_data:
+  rabbitmq_data:
+
+networks:
+  banking_net:
+    driver: bridge

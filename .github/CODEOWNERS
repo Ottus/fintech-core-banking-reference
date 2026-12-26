@@ -1,0 +1,7 @@
+# Enforce mandatory code review on critical financial, security, migration, and CI/CD paths
+/src/main/java/com/fintech/core/ledger/    @fintech-core-owners @fintech-security
+/src/main/java/com/fintech/core/auth/      @fintech-core-owners @fintech-security
+/src/main/java/com/fintech/core/transfer/  @fintech-core-owners @fintech-security
+/src/main/java/com/fintech/core/payment/   @fintech-core-owners @fintech-security
+/src/main/resources/db/migration/          @fintech-core-owners @fintech-dba @fintech-security
+/.github/workflows/                        @fintech-core-owners @fintech-security

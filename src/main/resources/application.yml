@@ -1,0 +1,64 @@
+spring:
+  application:
+    name: fintech-core-banking
+
+  threads:
+    virtual:
+      enabled: true
+
+  web:
+    error:
+      include-stacktrace: never
+      include-message: never
+      include-binding-errors: never
+      include-exception: false
+
+  jackson:
+    deserialization:
+      fail-on-unknown-properties: true
+
+  datasource:
+    connection-fetch: lazy
+    hikari:
+      maximum-pool-size: 25
+      minimum-idle: 5
+      connection-timeout: 5000
+      connection-init-sql: "SET statement_timeout = '5s'; SET lock_timeout = '3s'; SET idle_in_transaction_session_timeout = '10s';"
+
+  http:
+    clients:
+      imperative:
+        factory: jdk
+      connect-timeout: 3s
+      read-timeout: 5s
+      redirects: dont-follow
+
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+
+  flyway:
+    enabled: true
+    validate-on-migrate: true
+    clean-disabled: true
+    placeholders:
+      app_runtime_password: ${APP_RUNTIME_PASSWORD:dev_runtime_secret_change_me}
+
+  modulith:
+    events:
+      jdbc:
+        schema-initialization:
+          enabled: false
+        use-legacy-structure: false
+
+server:
+  port: 8080
+
+management:
+  server:
+    port: 8081
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus

@@ -1,0 +1,30 @@
+# Build outputs
+target/
+!.mvn/wrapper/maven-wrapper.properties
+
+# IDE & OS
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.settings/
+.classpath
+.project
+.DS_Store
+Thumbs.db
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.jks
+*.crt
+
+# Logs & Test artifacts
+*.log
+hs_err_pid*
+replay_pid*

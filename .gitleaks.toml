@@ -1,0 +1,12 @@
+title = "fintech-core-banking gitleaks config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Allow non-secret test fixtures and documentation placeholders"
+paths = [
+  '''^\.env\.example$''',
+  '''^docs/''',
+  '''^src/test/'''
+]

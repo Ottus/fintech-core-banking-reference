@@ -1,0 +1,23 @@
+spring:
+  flyway:
+    enabled: true
+    validate-on-migrate: true
+    clean-disabled: true
+    placeholders:
+      app_runtime_password: ${APP_RUNTIME_PASSWORD:test_runtime_secret_123}
+
+  jpa:
+    show-sql: false
+
+springdoc:
+  api-docs:
+    enabled: false
+  swagger-ui:
+    enabled: false
+
+management:
+  server:
+    port: 0
+  endpoint:
+    health:
+      show-details: never
