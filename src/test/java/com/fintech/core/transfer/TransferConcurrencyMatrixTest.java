@@ -446,12 +446,15 @@ class TransferConcurrencyMatrixTest extends IntegrationTestSupport {
     }
 
     private void fundWallet(String tellerToken, long walletId, String amount) throws Exception {
+        String refId = "FUND-" + UUID.randomUUID();
+        UUID approvalId = createApprovedWalletFund(
+                mockMvc, jsonMapper, jdbcTemplate, tellerToken, walletId, amount, "NGN", refId);
         mockMvc.perform(post("/api/v1/wallets/" + walletId + "/fund")
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + tellerToken)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"amount":%s,"currency":"NGN","referenceId":"FUND-%s"}
-                                """.formatted(amount, UUID.randomUUID())))
+                                {"amount":%s,"currency":"NGN","referenceId":"%s","approvalId":"%s"}
+                                """.formatted(amount, refId, approvalId)))
                 .andExpect(status().isOk());
     }
 }

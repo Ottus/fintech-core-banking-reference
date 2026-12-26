@@ -3,11 +3,16 @@ package com.fintech.core.transfer.internal;
 import com.fintech.core.shared.PiiMasker;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.amqp.core.Message;
+import org.springframework.amqp.core.MessageDeliveryMode;
+import org.springframework.amqp.core.MessageProperties;
+import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.nio.charset.StandardCharsets;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.List;
@@ -21,9 +26,11 @@ public class OutboxRelayService {
     private static final int MAX_RETRIES = 5;
 
     private final JdbcTemplate jdbcTemplate;
+    private final RabbitTemplate rabbitTemplate;
 
-    public OutboxRelayService(JdbcTemplate jdbcTemplate) {
+    public OutboxRelayService(JdbcTemplate jdbcTemplate, RabbitTemplate rabbitTemplate) {
         this.jdbcTemplate = jdbcTemplate;
+        this.rabbitTemplate = rabbitTemplate;
     }
 
     @Scheduled(fixedDelay = 1000)
@@ -35,7 +42,7 @@ public class OutboxRelayService {
     @Transactional
     public int relayPendingOutboxEvents() {
         List<PendingOutboxRow> due = jdbcTemplate.query("""
-                SELECT id, aggregate_type, aggregate_id, event_type, retry_count
+                SELECT id, aggregate_type, aggregate_id, event_type, payload::text AS payload_text, retry_count
                   FROM transfer.outbox_events
                  WHERE status = 'PENDING'
                    AND (next_attempt_at IS NULL OR next_attempt_at <= now())
@@ -48,20 +55,29 @@ public class OutboxRelayService {
                         rs.getString("aggregate_type"),
                         rs.getString("aggregate_id"),
                         rs.getString("event_type"),
+                        rs.getString("payload_text"),
                         rs.getInt("retry_count")),
                 BATCH_SIZE);
 
         int publishedCount = 0;
         for (PendingOutboxRow row : due) {
             try {
-                if (log.isDebugEnabled()) {
-                    String safeId = PiiMasker.sanitizeLog(String.valueOf(row.id()));
-                    String safeAggregateType = PiiMasker.sanitizeLog(row.aggregateType());
-                    String safeAggregateId = PiiMasker.sanitizeLog(row.aggregateId());
-                    String safeEventType = PiiMasker.sanitizeLog(row.eventType());
-                    log.debug("Relaying outbox event id={} aggregateType={} aggregateId={} eventType={}",
-                            safeId, safeAggregateType, safeAggregateId, safeEventType);
-                }
+                MessageProperties props = new MessageProperties();
+                props.setContentType(MessageProperties.CONTENT_TYPE_JSON);
+                props.setContentEncoding(StandardCharsets.UTF_8.name());
+                props.setDeliveryMode(MessageDeliveryMode.PERSISTENT);
+                props.setMessageId(row.id().toString());
+                props.setType(row.eventType());
+                props.setHeader("aggregateType", row.aggregateType());
+                props.setHeader("aggregateId", row.aggregateId());
+
+                byte[] body = (row.payloadText() != null ? row.payloadText() : "{}")
+                        .getBytes(StandardCharsets.UTF_8);
+                rabbitTemplate.send(
+                        RabbitOutboxConfig.OUTBOX_EXCHANGE,
+                        RabbitOutboxConfig.OUTBOX_ROUTING_KEY,
+                        new Message(body, props));
+
                 jdbcTemplate.update("""
                         UPDATE transfer.outbox_events
                            SET status = 'PUBLISHED',
@@ -71,6 +87,10 @@ public class OutboxRelayService {
                         row.id());
                 publishedCount++;
             } catch (RuntimeException ex) {
+                log.warn("Outbox publish failed id={} attempt={} type={}",
+                        PiiMasker.sanitizeLog(row.id().toString()),
+                        row.retryCount() + 1,
+                        PiiMasker.sanitizeLog(ex.getClass().getSimpleName()));
                 int nextRetry = row.retryCount() + 1;
                 if (nextRetry >= MAX_RETRIES) {
                     jdbcTemplate.update("""
@@ -104,6 +124,7 @@ public class OutboxRelayService {
             String aggregateType,
             String aggregateId,
             String eventType,
+            String payloadText,
             int retryCount) {
     }
 }

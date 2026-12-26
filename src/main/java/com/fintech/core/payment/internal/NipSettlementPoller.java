@@ -8,7 +8,6 @@ import com.fintech.core.transfer.TransferPublicApi;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.ApplicationEventPublisher;
-import org.springframework.data.domain.PageRequest;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -27,6 +26,7 @@ public class NipSettlementPoller {
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
     private static final int BATCH_SIZE = 50;
     private static final int MAX_TSQ_ATTEMPTS = 20;
+    private static final long CLAIM_LEASE_SECONDS = 60L;
     private static final long BASE_BACKOFF_MILLIS = 2_000L;
     private static final int MAX_BACKOFF_SHIFT = 6;
 
@@ -56,16 +56,41 @@ public class NipSettlementPoller {
     }
 
     public int pollDueTransactionsAsOf(Instant asOf) {
-        List<NipTransactionEntity> dueList = nipTransactionRepository.findDueForTsq(
-                asOf,
-                PageRequest.of(0, BATCH_SIZE));
-
+        List<ClaimedTsq> claimed = claimDueTransactions(asOf);
         int processed = 0;
-        for (NipTransactionEntity candidate : dueList) {
-            processSingleTsq(candidate.getId(), candidate.getTransferId(), candidate.getNipSessionId());
+        for (ClaimedTsq candidate : claimed) {
+            processSingleTsq(candidate.nipTxId(), candidate.transferId(), candidate.nipSessionId());
             processed++;
         }
         return processed;
+    }
+
+    private List<ClaimedTsq> claimDueTransactions(Instant asOf) {
+        List<ClaimedTsq> result = requiresNewTx.execute(status -> {
+            List<UUID> dueIds = nipTransactionRepository.findDueIdsForTsqSkipLocked(
+                    asOf, MAX_TSQ_ATTEMPTS, BATCH_SIZE);
+            if (dueIds.isEmpty()) {
+                return List.of();
+            }
+            Instant leaseUntil = asOf.plusSeconds(CLAIM_LEASE_SECONDS);
+            List<ClaimedTsq> claims = new java.util.ArrayList<>(dueIds.size());
+            for (UUID id : dueIds) {
+                NipTransactionEntity tx = nipTransactionRepository.findById(id).orElse(null);
+                if (tx == null) {
+                    continue;
+                }
+                // Advance next_tsq_at lease inside the SKIP LOCKED transaction so concurrent pods skip this row
+                // without holding a DB row lock across the outbound HTTP TSQ call.
+                tx.setNextTsqAt(leaseUntil);
+                nipTransactionRepository.save(tx);
+                claims.add(new ClaimedTsq(tx.getId(), tx.getTransferId(), tx.getNipSessionId()));
+            }
+            return claims;
+        });
+        return result != null ? result : List.of();
+    }
+
+    private record ClaimedTsq(UUID nipTxId, UUID transferId, String nipSessionId) {
     }
 
     private void processSingleTsq(UUID nipTxId, UUID transferId, String nipSessionId) {

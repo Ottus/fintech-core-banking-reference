@@ -1,6 +1,7 @@
 package com.fintech.core.transfer.internal;
 
 import com.fintech.core.auth.AuthenticatedActor;
+import com.fintech.core.fraud.VelocityReservation;
 import com.fintech.core.shared.DomainExceptions.BadRequestException;
 import com.fintech.core.shared.DomainExceptions.IdempotencyConflictException;
 import com.fintech.core.shared.DomainExceptions.InsufficientFundsException;
@@ -61,8 +62,12 @@ public class IdempotencyCoordinator {
         String idempotencyKey = normalizeIdempotencyKey(rawIdempotencyKey);
         Money normalizedMoney = validateRequest(request);
 
-        // Anti-enumeration BOLA check BEFORE claiming an idempotency record
+        // Anti-enumeration BOLA + owner-only spend guard BEFORE claiming an idempotency record
         WalletSummary sourceWallet = walletPublicApi.getOwnedOrAuthorizedWallet(request.sourceWalletId(), actor);
+        if (actor.role() != com.fintech.core.auth.Role.CUSTOMER
+                || !sourceWallet.ownerUserId().equals(actor.userId())) {
+            throw new ResourceForbiddenException("Wallet access denied");
+        }
 
         String requestHash = RequestHasher.hash(actor.userId(), request, normalizedMoney);
         ClaimResult claim;
@@ -76,17 +81,17 @@ public class IdempotencyCoordinator {
         }
 
         UUID claimToken = claim.claimToken();
-        boolean velocityReserved = false;
+        VelocityReservation velocityReservation = null;
         boolean transferCommitted = false;
+        boolean rollbackConfirmed = false;
         boolean handled = false;
         try {
-            transferGuardService.checkPreExecutionGuards(
+            velocityReservation = transferGuardService.checkPreExecutionGuards(
                     request.transferType(),
-                    actor.userId(),
+                    sourceWallet.ownerUserId(),
                     sourceWallet.kycTier(),
                     normalizedMoney.amount(),
                     request.currency());
-            velocityReserved = true;
 
             TransferResponse response = executeWithWalletStripeLock(actor, idempotencyKey, request, normalizedMoney);
             transferCommitted = true;
@@ -100,6 +105,7 @@ public class IdempotencyCoordinator {
             return TransferOutcome.fresh(httpStatus, response);
         } catch (InsufficientFundsException ex) {
             if (!transferCommitted) {
+                rollbackConfirmed = true;
                 idempotencyService.markFailedTerminal(
                         actor.userId(),
                         idempotencyKey,
@@ -111,6 +117,7 @@ public class IdempotencyCoordinator {
             throw ex;
         } catch (BadRequestException ex) {
             if (!transferCommitted) {
+                rollbackConfirmed = true;
                 idempotencyService.markFailedTerminal(
                         actor.userId(),
                         idempotencyKey,
@@ -122,6 +129,7 @@ public class IdempotencyCoordinator {
             throw ex;
         } catch (ResourceForbiddenException ex) {
             if (!transferCommitted) {
+                rollbackConfirmed = true;
                 idempotencyService.markFailedTerminal(
                         actor.userId(),
                         idempotencyKey,
@@ -133,6 +141,7 @@ public class IdempotencyCoordinator {
             throw ex;
         } catch (IdempotencyConflictException ex) {
             if (!transferCommitted) {
+                rollbackConfirmed = true;
                 idempotencyService.markFailedTerminal(
                         actor.userId(),
                         idempotencyKey,
@@ -155,11 +164,10 @@ public class IdempotencyCoordinator {
             handled = true;
             throw new ServiceUnavailableException("Service temporarily unavailable; safe to retry", ex);
         } finally {
-            if (velocityReserved && !transferCommitted) {
-                transferGuardService.releaseVelocityReservation(
-                        actor.userId(),
-                        normalizedMoney.amount(),
-                        request.currency());
+            // Fail closed on ambiguous exceptions (e.g. TransientDataAccessException after DB commit):
+            // only release the daily amount reservation when rollback is definitively confirmed.
+            if (velocityReservation != null && rollbackConfirmed && !transferCommitted) {
+                transferGuardService.releaseVelocityReservation(velocityReservation);
             }
             if (!handled && !transferCommitted) {
                 idempotencyService.releaseRetryableClaim(actor.userId(), idempotencyKey, claimToken);

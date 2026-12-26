@@ -1,13 +1,17 @@
 package com.fintech.core.payment;
 
 import com.fintech.core.IntegrationTestSupport;
+import com.fintech.core.payment.internal.NipOutboundListener;
 import com.fintech.core.payment.internal.NipSettlementPoller;
+import com.fintech.core.shared.CurrencyCode;
+import com.fintech.core.transfer.OutboundTransferRequestedEvent;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 import tools.jackson.databind.JsonNode;
@@ -21,6 +25,10 @@ import java.util.Map;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -40,6 +48,12 @@ class NipTimeoutTsqReversalTest extends IntegrationTestSupport {
 
     @Autowired
     private NipSettlementPoller nipSettlementPoller;
+
+    @Autowired
+    private NipOutboundListener nipOutboundListener;
+
+    @MockitoSpyBean
+    private MockNipAdapter spyNipAdapter;
 
     @AfterEach
     void resetNipAdapter() {
@@ -167,6 +181,84 @@ class NipTimeoutTsqReversalTest extends IntegrationTestSupport {
         assertThat((BigDecimal) refundEntries.getFirst().get("amount")).isEqualByComparingTo("250.0000");
     }
 
+    @Test
+    void outboundListenerRetryDoesNotRedispatchAndPollerCapsAtMaxAttempts() {
+        UUID transferId = UUID.randomUUID();
+        UUID nipTxId = UUID.randomUUID();
+        jdbcTemplate.update("""
+                INSERT INTO payment.nip_transactions (
+                    id, transfer_id, nip_session_id, name_enquiry_ref, dest_bank_code, dest_account_number,
+                    amount, currency, status, attempt_count, next_tsq_at, created_at, updated_at
+                ) VALUES (?, ?, 'NIP-RETRY-1', 'NEQ-1', '058', '0123456789',
+                          100.00, 'NGN', 'PENDING', 19, now() - interval '10 seconds', now(), now())
+                """, nipTxId, transferId);
+
+        try {
+            clearInvocations(spyNipAdapter);
+            nipOutboundListener.onOutboundTransferRequested(new OutboundTransferRequestedEvent(
+                    transferId,
+                    UUID.randomUUID(),
+                    1L,
+                    "058",
+                    "0123456789",
+                    "NEQ-1",
+                    new BigDecimal("100.00"),
+                    CurrencyCode.NGN));
+            verify(spyNipAdapter, never()).sendOutboundTransfer(any());
+
+            // Attempt 20 hits MAX_TSQ_ATTEMPTS on TIMEOUT, stops polling (next_tsq_at = NULL), and escalates.
+            mockNipAdapter.setTsqMode(MockNipAdapter.Mode.TIMEOUT);
+            Instant pollAt = Instant.now();
+            int firstPoll = nipSettlementPoller.pollDueTransactionsAsOf(pollAt);
+            assertThat(firstPoll).isGreaterThanOrEqualTo(1);
+
+            Map<String, Object> escalated = jdbcTemplate.queryForMap(
+                    "SELECT attempt_count, next_tsq_at, status, last_error FROM payment.nip_transactions WHERE id = ?",
+                    nipTxId);
+            assertThat(escalated.get("attempt_count")).isEqualTo(20);
+            assertThat(escalated.get("next_tsq_at")).isNull();
+            assertThat(escalated.get("status")).isEqualTo("PENDING_RECONCILIATION");
+            assertThat(String.valueOf(escalated.get("last_error"))).contains("TSQ retry cap reached (20)");
+
+            // Subsequent poll must NOT pick up the escalated row again.
+            clearInvocations(spyNipAdapter);
+            nipSettlementPoller.pollDueTransactionsAsOf(pollAt.plusSeconds(3600));
+            verify(spyNipAdapter, never()).queryTransactionStatus(transferId, "NIP-RETRY-1");
+        } finally {
+            jdbcTemplate.update(
+                    "UPDATE payment.nip_transactions SET status = 'FAILED', next_tsq_at = NULL WHERE id = ?",
+                    nipTxId);
+        }
+    }
+
+    @Test
+    void skipLockedClaimLeasePreventsImmediateDoublePoll() {
+        UUID transferId = UUID.randomUUID();
+        UUID nipTxId = UUID.randomUUID();
+        Instant asOf = Instant.now();
+        jdbcTemplate.update("""
+                INSERT INTO payment.nip_transactions (
+                    id, transfer_id, nip_session_id, name_enquiry_ref, dest_bank_code, dest_account_number,
+                    amount, currency, status, attempt_count, next_tsq_at, created_at, updated_at
+                ) VALUES (?, ?, 'NIP-LEASE-1', 'NEQ-2', '058', '0123456789',
+                          50.00, 'NGN', 'PENDING_RECONCILIATION', 1, ?, now(), now())
+                """, nipTxId, transferId, java.sql.Timestamp.from(asOf.minusSeconds(5)));
+
+        try {
+            mockNipAdapter.setTsqMode(MockNipAdapter.Mode.TIMEOUT);
+            nipSettlementPoller.pollDueTransactionsAsOf(asOf);
+
+            // Immediately polling again at the same asOf must skip the row because next_tsq_at moved forward.
+            clearInvocations(spyNipAdapter);
+            nipSettlementPoller.pollDueTransactionsAsOf(asOf);
+            verify(spyNipAdapter, never()).queryTransactionStatus(transferId, "NIP-LEASE-1");
+        } finally {
+            jdbcTemplate.update(
+                    "UPDATE payment.nip_transactions SET status = 'FAILED', next_tsq_at = NULL WHERE id = ?",
+                    nipTxId);
+        }
+    }
+
     private void awaitStatus(String sql, UUID id, String expectedStatus) throws InterruptedException {
         Instant deadline = Instant.now().plus(Duration.ofSeconds(10));
         String latest = null;
@@ -218,12 +310,15 @@ class NipTimeoutTsqReversalTest extends IntegrationTestSupport {
     }
 
     private void fundWallet(String tellerToken, long walletId, String amount) throws Exception {
+        String refId = "FUND-" + UUID.randomUUID();
+        UUID approvalId = createApprovedWalletFund(
+                mockMvc, jsonMapper, jdbcTemplate, tellerToken, walletId, amount, "NGN", refId);
         mockMvc.perform(post("/api/v1/wallets/" + walletId + "/fund")
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + tellerToken)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"amount":%s,"currency":"NGN","referenceId":"FUND-%s"}
-                                """.formatted(amount, UUID.randomUUID())))
+                                {"amount":%s,"currency":"NGN","referenceId":"%s","approvalId":"%s"}
+                                """.formatted(amount, refId, approvalId)))
                 .andExpect(status().isOk());
     }
 }

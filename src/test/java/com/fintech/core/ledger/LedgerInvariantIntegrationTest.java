@@ -196,12 +196,15 @@ class LedgerInvariantIntegrationTest extends IntegrationTestSupport {
         long walletId = walletJson.get("id").asLong();
         UUID ledgerAccountId = UUID.fromString(walletJson.get("ledgerAccountId").asText());
 
+        String fundRef = "FUND-" + UUID.randomUUID();
+        UUID fundApprovalId = createApprovedWalletFund(
+                mockMvc, jsonMapper, jdbcTemplate, tellerToken, walletId, "250.50", "NGN", fundRef);
         MvcResult fundRes = mockMvc.perform(post("/api/v1/wallets/" + walletId + "/fund")
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + tellerToken)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"amount":250.50,"currency":"NGN","referenceId":"FUND-%s","description":"Cash deposit"}
-                                """.formatted(UUID.randomUUID())))
+                                {"amount":250.50,"currency":"NGN","referenceId":"%s","description":"Cash deposit","approvalId":"%s"}
+                                """.formatted(fundRef, fundApprovalId)))
                 .andExpect(status().isOk())
                 .andReturn();
 
@@ -248,6 +251,22 @@ class LedgerInvariantIntegrationTest extends IntegrationTestSupport {
         assertThatThrownBy(() -> ledgerPublicApi.postBalancedJournal(command))
                 .isInstanceOf(IdempotencyConflictException.class);
         assertThat(ledgerPublicApi.getLedgerBalance(liabilityId)).isEqualByComparingTo("25.0000");
+    }
+
+    @Test
+    void databaseRejectsMismatchedCurrencyEntryViaCompositeForeignKey() {
+        UUID settlementNgn = ledgerPublicApi.getSystemAccountId("SETTLEMENT_MAIN_NGN");
+        TransactionTemplate txTemplate = new TransactionTemplate(transactionManager);
+        UUID journalId = UUID.randomUUID();
+
+        assertThatThrownBy(() -> txTemplate.executeWithoutResult(status -> {
+            jdbcTemplate.update(
+                    "INSERT INTO ledger.journals (id, reference_id, journal_type, currency, description) VALUES (?, ?, 'TEST', 'NGN', 'fx mismatch')",
+                    journalId, "FX-" + journalId);
+            jdbcTemplate.update(
+                    "INSERT INTO ledger.ledger_entries (id, journal_id, ledger_account_id, entry_type, amount, currency) VALUES (?, ?, ?, 'DEBIT', 10.0000, 'USD')",
+                    UUID.randomUUID(), journalId, settlementNgn);
+        })).isInstanceOf(DataAccessException.class);
     }
 
     private UUID registerAndGetUserId(String email, String password) throws Exception {

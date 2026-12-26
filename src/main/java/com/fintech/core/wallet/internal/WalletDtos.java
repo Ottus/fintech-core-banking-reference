@@ -26,7 +26,8 @@ public final class WalletDtos {
             @NotNull @Digits(integer = 15, fraction = 2) BigDecimal amount,
             @NotNull CurrencyCode currency,
             @NotBlank @Size(max = 100) String referenceId,
-            @Size(max = 255) String description) {
+            @Size(max = 255) String description,
+            @NotNull UUID approvalId) {
     }
 
     public record FreezeWalletRequest(

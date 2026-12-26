@@ -3,6 +3,7 @@ package com.fintech.core.transfer.internal;
 import com.fintech.core.auth.KycTier;
 import com.fintech.core.fraud.FraudCheckApi;
 import com.fintech.core.fraud.KillSwitchService;
+import com.fintech.core.fraud.VelocityReservation;
 import com.fintech.core.shared.CorrelationContext;
 import com.fintech.core.shared.CurrencyCode;
 import com.fintech.core.shared.DomainExceptions.ServiceUnavailableException;
@@ -31,7 +32,7 @@ public class TransferGuardService {
         this.jsonMapper = jsonMapper;
     }
 
-    public void checkPreExecutionGuards(
+    public VelocityReservation checkPreExecutionGuards(
             TransferType transferType,
             UUID actorId,
             KycTier kycTier,
@@ -40,11 +41,11 @@ public class TransferGuardService {
         if (transferType == TransferType.NIP_OUTBOUND && killSwitchService.isNipOutboundHalted()) {
             throw new ServiceUnavailableException("NIP outbound transfers are temporarily halted");
         }
-        fraudCheckApi.evaluateTransfer(actorId, kycTier, amount, currency);
+        return fraudCheckApi.reserveTransfer(actorId, kycTier, amount, currency);
     }
 
-    public void releaseVelocityReservation(UUID actorId, BigDecimal amount, CurrencyCode currency) {
-        fraudCheckApi.releaseReservation(actorId, amount, currency);
+    public void releaseVelocityReservation(VelocityReservation reservation) {
+        fraudCheckApi.releaseReservation(reservation);
     }
 
     public String serializeResponse(TransferResponse response) {

@@ -2,6 +2,7 @@ package com.fintech.core.fraud.internal;
 
 import com.fintech.core.auth.KycTier;
 import com.fintech.core.fraud.FraudCheckApi;
+import com.fintech.core.fraud.VelocityReservation;
 import com.fintech.core.shared.CurrencyCode;
 import com.fintech.core.shared.DomainExceptions.BadRequestException;
 import com.fintech.core.shared.DomainExceptions.InsufficientFundsException;
@@ -25,17 +26,20 @@ import java.util.UUID;
 public class RedisVelocityLimiter implements FraudCheckApi {
 
     private static final Logger log = LoggerFactory.getLogger(RedisVelocityLimiter.class);
-    private static final long HOURLY_WINDOW_SECONDS = 3600L;
-    private static final long DAILY_WINDOW_SECONDS = 86400L;
+    static final long HOURLY_WINDOW_SECONDS = 3600L;
+    static final long DAILY_WINDOW_SECONDS = 86400L;
+    private static final long TTL_GRACE_SECONDS = 60L;
 
     private static final DefaultRedisScript<Long> VELOCITY_LUA_SCRIPT = new DefaultRedisScript<>("""
             local countKey = KEYS[1]
             local amountKey = KEYS[2]
+            local resKey = KEYS[3]
             local maxCount = tonumber(ARGV[1])
             local txAmount = tonumber(ARGV[2])
             local maxDailyAmount = tonumber(ARGV[3])
             local hourlyTtl = tonumber(ARGV[4])
             local dailyTtl = tonumber(ARGV[5])
+            local resValue = ARGV[6]
 
             local currentCount = tonumber(redis.call('GET', countKey) or '0')
             if (currentCount + 1) > maxCount then
@@ -57,29 +61,52 @@ public class RedisVelocityLimiter implements FraudCheckApi {
                 redis.call('EXPIRE', amountKey, dailyTtl)
             end
 
+            redis.call('SET', resKey, resValue, 'EX', dailyTtl)
             return 0
             """, Long.class);
 
+    /**
+     * Releases ONLY the daily amount reservation for the exact bucket captured at reservation time,
+     * guarded by single-use deletion of resKey. Hourly attempt counts are intentionally NOT released.
+     */
     private static final DefaultRedisScript<Long> RELEASE_VELOCITY_LUA_SCRIPT = new DefaultRedisScript<>("""
-            local countKey = KEYS[1]
-            local amountKey = KEYS[2]
-            local txAmount = tonumber(ARGV[1])
+            local amountKey = KEYS[1]
+            local resKey = KEYS[2]
 
-            local currentCount = tonumber(redis.call('GET', countKey) or '0')
-            if currentCount > 1 then
-                redis.call('DECR', countKey)
-            else
-                redis.call('DEL', countKey)
+            local stored = redis.call('GET', resKey)
+            if not stored then
+                return 0
             end
 
-            local currentAmount = tonumber(redis.call('GET', amountKey) or '0')
+            local sep = string.find(stored, '|', 1, true)
+            if not sep then
+                redis.call('DEL', resKey)
+                return 0
+            end
+
+            local storedBucketKey = string.sub(stored, 1, sep - 1)
+            local txAmount = tonumber(string.sub(stored, sep + 1))
+            if storedBucketKey ~= amountKey or not txAmount or txAmount <= 0 then
+                return 0
+            end
+
+            if redis.call('DEL', resKey) ~= 1 then
+                return 0
+            end
+
+            local currentRaw = redis.call('GET', amountKey)
+            if not currentRaw then
+                return 0
+            end
+
+            local currentAmount = tonumber(currentRaw)
             if currentAmount > txAmount then
                 redis.call('DECRBY', amountKey, txAmount)
             else
                 redis.call('DEL', amountKey)
             end
 
-            return 0
+            return 1
             """, Long.class);
 
     private final VelocityRuleRepository velocityRuleRepository;
@@ -100,11 +127,17 @@ public class RedisVelocityLimiter implements FraudCheckApi {
     }
 
     @Override
-    public void evaluateTransfer(UUID actorId, KycTier tier, BigDecimal amount, CurrencyCode currency) {
+    public VelocityReservation reserveTransfer(UUID actorId, KycTier tier, BigDecimal amount, CurrencyCode currency) {
+        return reserveTransferAt(actorId, tier, amount, currency, Instant.now());
+    }
+
+    public VelocityReservation reserveTransferAt(
+            UUID actorId, KycTier tier, BigDecimal amount, CurrencyCode currency, Instant now) {
         Objects.requireNonNull(actorId, "actorId must not be null");
         Objects.requireNonNull(tier, "tier must not be null");
         Objects.requireNonNull(amount, "amount must not be null");
         Objects.requireNonNull(currency, "currency must not be null");
+        Objects.requireNonNull(now, "now must not be null");
 
         if (amount.signum() <= 0) {
             throw new BadRequestException("Transfer amount must be positive");
@@ -128,19 +161,25 @@ public class RedisVelocityLimiter implements FraudCheckApi {
             throw new InsufficientFundsException("Transfer amount exceeds KYC tier single transaction limit");
         }
 
-        String hourlyKey = "fraud:vel:hourly:" + actorId + ":" + currency.name();
-        String dailyKey = "fraud:vel:daily:" + actorId + ":" + currency.name();
+        long epochHour = now.getEpochSecond() / HOURLY_WINDOW_SECONDS;
+        long epochDay = now.getEpochSecond() / DAILY_WINDOW_SECONDS;
+        String hourlyKey = hourlyBucketKey(actorId, currency, epochHour);
+        String dailyKey = dailyBucketKey(actorId, currency, epochDay);
+        UUID reservationId = UUID.randomUUID();
+        String resKey = reservationKey(reservationId);
+        String reservationRecord = dailyKey + "|" + txAmountMinorUnits;
 
         Long scriptResult;
         try {
             scriptResult = velocityRedisService.executeVelocityScript(
                     VELOCITY_LUA_SCRIPT,
-                    List.of(hourlyKey, dailyKey),
+                    List.of(hourlyKey, dailyKey, resKey),
                     String.valueOf(rule.getHourlyTxCount()),
                     String.valueOf(txAmountMinorUnits),
                     String.valueOf(dailyCapMinorUnits),
-                    String.valueOf(HOURLY_WINDOW_SECONDS),
-                    String.valueOf(DAILY_WINDOW_SECONDS));
+                    String.valueOf(HOURLY_WINDOW_SECONDS + TTL_GRACE_SECONDS),
+                    String.valueOf(DAILY_WINDOW_SECONDS + TTL_GRACE_SECONDS),
+                    reservationRecord);
         } catch (Exception ex) {
             log.warn("Redis velocity check failed closed for actor={} reason={}",
                     PiiMasker.sanitizeLog(actorId.toString()),
@@ -163,34 +202,42 @@ public class RedisVelocityLimiter implements FraudCheckApi {
         if (scriptResult != 0L) {
             throw new ServiceUnavailableException("Unexpected velocity limiter state; failing closed");
         }
+
+        return new VelocityReservation(reservationId, hourlyKey, dailyKey, txAmountMinorUnits);
     }
 
     @Override
-    public void releaseReservation(UUID actorId, BigDecimal amount, CurrencyCode currency) {
-        if (actorId == null || amount == null || currency == null || amount.signum() <= 0) {
+    public void releaseReservation(VelocityReservation reservation) {
+        if (reservation == null
+                || reservation.reservationId() == null
+                || reservation.dailyBucketKey() == null
+                || reservation.dailyBucketKey().isBlank()
+                || reservation.amountMinorUnits() <= 0) {
             return;
         }
-        long txAmountMinorUnits;
-        try {
-            txAmountMinorUnits = amount.movePointRight(currency.scale()).longValueExact();
-        } catch (ArithmeticException ex) {
-            log.warn("Skipping velocity release due to invalid precision for actor={}",
-                    PiiMasker.sanitizeLog(actorId.toString()));
-            return;
-        }
-        String hourlyKey = "fraud:vel:hourly:" + actorId + ":" + currency.name();
-        String dailyKey = "fraud:vel:daily:" + actorId + ":" + currency.name();
+        String resKey = reservationKey(reservation.reservationId());
         try {
             velocityRedisService.executeReleaseScript(
                     RELEASE_VELOCITY_LUA_SCRIPT,
-                    List.of(hourlyKey, dailyKey),
-                    String.valueOf(txAmountMinorUnits));
+                    List.of(reservation.dailyBucketKey(), resKey));
         } catch (Exception ex) {
             // Never mask the original transfer error (e.g. 422/400/503) if compensating release fails.
-            log.warn("Failed to release velocity reservation for actor={} reason={}",
-                    PiiMasker.sanitizeLog(actorId.toString()),
+            log.warn("Failed to release velocity reservation id={} reason={}",
+                    PiiMasker.sanitizeLog(reservation.reservationId().toString()),
                     PiiMasker.sanitizeLog(ex.getClass().getSimpleName()));
         }
+    }
+
+    public static String hourlyBucketKey(UUID actorId, CurrencyCode currency, long epochHour) {
+        return "fraud:vel:hourly:" + actorId + ":" + currency.name() + ":" + epochHour;
+    }
+
+    public static String dailyBucketKey(UUID actorId, CurrencyCode currency, long epochDay) {
+        return "fraud:vel:daily:" + actorId + ":" + currency.name() + ":" + epochDay;
+    }
+
+    private static String reservationKey(UUID reservationId) {
+        return "fraud:vel:res:" + reservationId;
     }
 
     private void recordAmlAlert(String alertType, UUID actorId, int riskScore, String ruleTriggered) {

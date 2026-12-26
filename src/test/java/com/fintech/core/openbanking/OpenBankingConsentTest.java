@@ -235,6 +235,29 @@ class OpenBankingConsentTest extends IntegrationTestSupport {
                 .andExpect(status().isForbidden());
     }
 
+    @Test
+    void consentMissingAccountsReadScopeReturns403() throws Exception {
+        UserSession customer = registerAndLoginCustomer();
+        String adminToken = registerAndLoginAdmin();
+        long walletId = createAndFundWallet(adminToken, customer.userId(), "500.00");
+
+        MvcResult createResult = mockMvc.perform(post("/api/v1/openbanking/consents")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + customer.accessToken())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"tppId":"tpp-wrong-scope","scopes":"payments:write balance:read"}
+                                """))
+                .andExpect(status().isCreated())
+                .andReturn();
+        UUID consentId = UUID.fromString(
+                jsonMapper.readTree(createResult.getResponse().getContentAsString()).get("consentId").asText());
+
+        mockMvc.perform(get("/api/v1/openbanking/accounts/{walletId}/summary", walletId)
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + customer.accessToken())
+                        .header("X-Consent-Id", consentId.toString()))
+                .andExpect(status().isForbidden());
+    }
+
     private UUID createConsent(String customerToken, String tppId) throws Exception {
         MvcResult res = mockMvc.perform(post("/api/v1/openbanking/consents")
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + customerToken)
@@ -306,12 +329,15 @@ class OpenBankingConsentTest extends IntegrationTestSupport {
                 .andReturn();
         long walletId = jsonMapper.readTree(createWalletRes.getResponse().getContentAsString()).get("id").asLong();
 
+        String refId = "ob-fund-" + UUID.randomUUID();
+        UUID approvalId = createApprovedWalletFund(
+                mockMvc, jsonMapper, jdbcTemplate, adminToken, walletId, amount, "NGN", refId);
         mockMvc.perform(post("/api/v1/wallets/{id}/fund", walletId)
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"amount":%s,"currency":"NGN","referenceId":"ob-fund-%s","description":"OpenBanking test funding"}
-                                """.formatted(amount, UUID.randomUUID())))
+                                {"amount":%s,"currency":"NGN","referenceId":"%s","description":"OpenBanking test funding","approvalId":"%s"}
+                                """.formatted(amount, refId, approvalId)))
                 .andExpect(status().isOk());
         return walletId;
     }

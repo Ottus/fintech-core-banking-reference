@@ -37,7 +37,7 @@ public class TransferController {
     }
 
     @PostMapping
-    @PreAuthorize("hasAnyRole('CUSTOMER', 'TELLER')")
+    @PreAuthorize("hasRole('CUSTOMER')")
     public ResponseEntity<Object> createTransfer(
             @AuthenticationPrincipal AuthenticatedActor actor,
             @RequestHeader("Idempotency-Key") String idempotencyKey,

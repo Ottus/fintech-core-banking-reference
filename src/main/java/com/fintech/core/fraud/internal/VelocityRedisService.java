@@ -22,7 +22,8 @@ class VelocityRedisService {
             String txAmountMinorUnits,
             String dailyCapMinorUnits,
             String hourlyWindowSeconds,
-            String dailyWindowSeconds) {
+            String dailyWindowSeconds,
+            String reservationRecord) {
         return stringRedisTemplate.execute(
                 script,
                 keys,
@@ -30,13 +31,13 @@ class VelocityRedisService {
                 txAmountMinorUnits,
                 dailyCapMinorUnits,
                 hourlyWindowSeconds,
-                dailyWindowSeconds);
+                dailyWindowSeconds,
+                reservationRecord);
     }
 
     Long executeReleaseScript(
             DefaultRedisScript<Long> script,
-            List<String> keys,
-            String txAmountMinorUnits) {
-        return stringRedisTemplate.execute(script, keys, txAmountMinorUnits);
+            List<String> keys) {
+        return stringRedisTemplate.execute(script, keys);
     }
 }

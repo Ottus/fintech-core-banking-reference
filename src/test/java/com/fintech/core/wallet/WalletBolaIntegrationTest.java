@@ -103,25 +103,63 @@ class WalletBolaIntegrationTest extends IntegrationTestSupport {
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken))
                 .andExpect(status().isOk());
 
-        // CUSTOMER cannot fund own wallet; TELLER can
+        // CUSTOMER cannot fund own wallet; TELLER without approval is rejected; TELLER with distinct checker succeeds once
         mockMvc.perform(post("/api/v1/wallets/" + walletAId + "/fund")
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + customerAToken)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"amount":100.00,"currency":"NGN","referenceId":"CUST-FUND-%s"}
-                                """.formatted(UUID.randomUUID())))
+                                {"amount":100.00,"currency":"NGN","referenceId":"CUST-FUND-%s","approvalId":"%s"}
+                                """.formatted(UUID.randomUUID(), UUID.randomUUID())))
+                .andExpect(status().isForbidden());
+
+        // TELLER cannot directly drain any customer wallet via POST /api/v1/transfers
+        mockMvc.perform(post("/api/v1/transfers")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + tellerToken)
+                        .header("Idempotency-Key", UUID.randomUUID().toString())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "transferType": "INTERNAL",
+                                  "sourceWalletId": %d,
+                                  "destWalletId": %d,
+                                  "amount": 50.00,
+                                  "currency": "NGN"
+                                }
+                                """.formatted(walletAId, walletBId)))
+                .andExpect(status().isForbidden());
+
+        String refId = "TELLER-FUND-" + UUID.randomUUID();
+        UUID fundApprovalId = createApprovedWalletFund(
+                mockMvc, jsonMapper, jdbcTemplate, tellerToken, walletAId, "100.00", "NGN", refId);
+
+        // Tampered funding amount against approved payload -> 403 Forbidden
+        mockMvc.perform(post("/api/v1/wallets/" + walletAId + "/fund")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + tellerToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"amount":999.00,"currency":"NGN","referenceId":"%s","approvalId":"%s"}
+                                """.formatted(refId, fundApprovalId)))
                 .andExpect(status().isForbidden());
 
         MvcResult fundResult = mockMvc.perform(post("/api/v1/wallets/" + walletAId + "/fund")
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + tellerToken)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"amount":100.00,"currency":"NGN","referenceId":"TELLER-FUND-%s"}
-                                """.formatted(UUID.randomUUID())))
+                                {"amount":100.00,"currency":"NGN","referenceId":"%s","approvalId":"%s"}
+                                """.formatted(refId, fundApprovalId)))
                 .andExpect(status().isOk())
                 .andReturn();
         JsonNode fundJson = jsonMapper.readTree(fundResult.getResponse().getContentAsString());
         assertThat(fundJson.get("balance").decimalValue()).isEqualByComparingTo("100.00");
+
+        // Replaying a CONSUMED approval -> 409 Conflict
+        mockMvc.perform(post("/api/v1/wallets/" + walletAId + "/fund")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + tellerToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"amount":100.00,"currency":"NGN","referenceId":"%s","approvalId":"%s"}
+                                """.formatted(refId, fundApprovalId)))
+                .andExpect(status().isConflict());
 
         // CUSTOMER and TELLER cannot freeze; COMPLIANCE_OFFICER can
         mockMvc.perform(post("/api/v1/wallets/" + walletAId + "/freeze")
@@ -150,12 +188,15 @@ class WalletBolaIntegrationTest extends IntegrationTestSupport {
                 .andExpect(jsonPath("$.status").value("FROZEN"));
 
         // Funding a frozen wallet is rejected with 409 Conflict
+        String frozenRef = "FROZEN-FUND-" + UUID.randomUUID();
+        UUID frozenApprovalId = createApprovedWalletFund(
+                mockMvc, jsonMapper, jdbcTemplate, tellerToken, walletAId, "50.00", "NGN", frozenRef);
         mockMvc.perform(post("/api/v1/wallets/" + walletAId + "/fund")
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + tellerToken)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"amount":50.00,"currency":"NGN","referenceId":"FROZEN-FUND-%s"}
-                                """.formatted(UUID.randomUUID())))
+                                {"amount":50.00,"currency":"NGN","referenceId":"%s","approvalId":"%s"}
+                                """.formatted(frozenRef, frozenApprovalId)))
                 .andExpect(status().isConflict());
 
         // WalletPublicApi.getOwnedOrAuthorizedWallet BOLA verification

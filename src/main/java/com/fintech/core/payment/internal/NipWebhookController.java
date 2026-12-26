@@ -1,6 +1,7 @@
 package com.fintech.core.payment.internal;
 
 import com.fintech.core.audit.AuditPublicApi;
+import com.fintech.core.shared.CurrencyCode;
 import com.fintech.core.shared.DomainExceptions.BadRequestException;
 import com.fintech.core.shared.DomainExceptions.IdempotencyConflictException;
 import com.fintech.core.shared.PiiMasker;
@@ -22,6 +23,7 @@ import tools.jackson.databind.json.JsonMapper;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
@@ -120,9 +122,20 @@ public class NipWebhookController {
         if (payload == null
                 || payload.webhookEventId() == null || payload.webhookEventId().isBlank()
                 || payload.transferId() == null
-                || payload.status() == null || payload.status().isBlank()) {
+                || payload.status() == null || payload.status().isBlank()
+                || payload.amount() == null || payload.amount().signum() <= 0
+                || payload.currency() == null) {
             throw new BadRequestException("Missing required webhook fields");
         }
+
+        // Cross-check settled amount and currency before accepting the webhook receipt or mutating transfer state.
+        nipTransactionRepository.findByTransferIdForUpdate(payload.transferId()).ifPresent(tx -> {
+            if (tx.getCurrency() != payload.currency() || tx.getAmount().compareTo(payload.amount()) != 0) {
+                throw new IdempotencyConflictException(
+                        "Webhook amount/currency mismatch for transfer " + payload.transferId());
+            }
+        });
+        transferPublicApi.verifyNipSettlementAmount(payload.transferId(), payload.amount(), payload.currency());
 
         String normalizedEventId = payload.webhookEventId().trim();
         String payloadHash = sha256Hex(rawBody);
@@ -232,6 +245,8 @@ public class NipWebhookController {
             UUID transferId,
             String nipSessionId,
             String status,
+            BigDecimal amount,
+            CurrencyCode currency,
             String reason) {
     }
 

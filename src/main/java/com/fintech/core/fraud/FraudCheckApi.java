@@ -8,10 +8,11 @@ import java.util.UUID;
 
 public interface FraudCheckApi {
 
-    void evaluateTransfer(UUID actorId, KycTier tier, BigDecimal amount, CurrencyCode currency);
+    VelocityReservation reserveTransfer(UUID actorId, KycTier tier, BigDecimal amount, CurrencyCode currency);
 
     /**
-     * Releases a previously reserved velocity increment when the transfer aborts prior to commit.
+     * Releases only the daily amount reservation for a definitively rolled-back transfer.
+     * Hourly attempt counts remain burned to prevent unlimited balance-probing.
      */
-    void releaseReservation(UUID actorId, BigDecimal amount, CurrencyCode currency);
+    void releaseReservation(VelocityReservation reservation);
 }

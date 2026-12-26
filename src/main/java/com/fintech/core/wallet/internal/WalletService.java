@@ -4,6 +4,7 @@ import com.fintech.core.audit.AuditPublicApi;
 import com.fintech.core.auth.AuthPublicApi;
 import com.fintech.core.auth.AuthenticatedActor;
 import com.fintech.core.auth.Role;
+import com.fintech.core.fraud.MakerCheckerApi;
 import com.fintech.core.ledger.AccountClass;
 import com.fintech.core.ledger.EntryType;
 import com.fintech.core.ledger.JournalLine;
@@ -42,6 +43,7 @@ public class WalletService implements WalletPublicApi {
     private final WalletRepository walletRepository;
     private final AuthPublicApi authPublicApi;
     private final LedgerPublicApi ledgerPublicApi;
+    private final MakerCheckerApi makerCheckerApi;
     private final AuditPublicApi auditPublicApi;
     private final JsonMapper jsonMapper;
 
@@ -49,11 +51,13 @@ public class WalletService implements WalletPublicApi {
             WalletRepository walletRepository,
             AuthPublicApi authPublicApi,
             LedgerPublicApi ledgerPublicApi,
+            MakerCheckerApi makerCheckerApi,
             AuditPublicApi auditPublicApi,
             JsonMapper jsonMapper) {
         this.walletRepository = walletRepository;
         this.authPublicApi = authPublicApi;
         this.ledgerPublicApi = ledgerPublicApi;
+        this.makerCheckerApi = makerCheckerApi;
         this.auditPublicApi = auditPublicApi;
         this.jsonMapper = jsonMapper;
     }
@@ -106,6 +110,13 @@ public class WalletService implements WalletPublicApi {
         Objects.requireNonNull(actor, "AuthenticatedActor must not be null");
 
         Money amount = Money.ofPositive(request.amount(), request.currency());
+        String normalizedRef = request.referenceId().trim();
+        makerCheckerApi.consumeApprovedRequest(
+                request.approvalId(),
+                "WALLET_FUND",
+                String.valueOf(walletId),
+                payloadJson -> verifyApprovedFundingPayload(payloadJson, amount, request.currency(), normalizedRef));
+
         WalletEntity wallet = walletRepository.findByIdForUpdate(walletId)
                 .orElseThrow(() -> new ResourceForbiddenException("Wallet access denied"));
 
@@ -122,7 +133,7 @@ public class WalletService implements WalletPublicApi {
                 : "Wallet funding";
 
         UUID journalId = ledgerPublicApi.postBalancedJournal(new PostingCommand(
-                request.referenceId().trim(),
+                normalizedRef,
                 "WALLET_FUNDING",
                 description,
                 List.of(
@@ -277,6 +288,29 @@ public class WalletService implements WalletPublicApi {
         }
         wallet.setBalance(newBalance);
         walletRepository.saveAndFlush(wallet);
+    }
+
+    private void verifyApprovedFundingPayload(
+            String payloadJson,
+            Money expectedAmount,
+            CurrencyCode expectedCurrency,
+            String expectedRefId) {
+        try {
+            var node = jsonMapper.readTree(payloadJson);
+            BigDecimal approvedAmount = node.path("amount").decimalValue();
+            String approvedCurrency = node.path("currency").asText();
+            String approvedRefId = node.path("referenceId").asText();
+            if (approvedAmount == null
+                    || approvedAmount.compareTo(expectedAmount.amount()) != 0
+                    || !expectedCurrency.name().equals(approvedCurrency)
+                    || !expectedRefId.equals(approvedRefId)) {
+                throw new ResourceForbiddenException("Approval payload does not match funding request");
+            }
+        } catch (ResourceForbiddenException ex) {
+            throw ex;
+        } catch (tools.jackson.core.JacksonException | IllegalArgumentException ex) {
+            throw new ResourceForbiddenException("Approval payload could not be verified");
+        }
     }
 
     private static String walletAuditShardKey(Long walletId) {

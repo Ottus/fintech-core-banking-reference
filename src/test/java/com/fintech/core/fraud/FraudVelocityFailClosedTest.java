@@ -1,6 +1,9 @@
 package com.fintech.core.fraud;
 
 import com.fintech.core.IntegrationTestSupport;
+import com.fintech.core.auth.KycTier;
+import com.fintech.core.fraud.internal.RedisVelocityLimiter;
+import com.fintech.core.shared.CurrencyCode;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.RedisConnectionFailureException;
@@ -14,6 +17,7 @@ import org.springframework.test.web.servlet.MvcResult;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.math.BigDecimal;
+import java.time.Instant;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -37,6 +41,9 @@ class FraudVelocityFailClosedTest extends IntegrationTestSupport {
 
     @MockitoSpyBean
     private StringRedisTemplate stringRedisTemplate;
+
+    @Autowired
+    private RedisVelocityLimiter redisVelocityLimiter;
 
     @Test
     void redisOutageFailsClosedWith503ZeroDebitsAndRetryableIdempotency() throws Exception {
@@ -72,7 +79,7 @@ class FraudVelocityFailClosedTest extends IntegrationTestSupport {
         try {
             doThrow(new RedisConnectionFailureException("Simulated Redis outage"))
                     .when(stringRedisTemplate)
-                    .execute(any(), anyList(), any(), any(), any(), any(), any());
+                    .execute(any(), anyList(), any(), any(), any(), any(), any(), any());
 
             mockMvc.perform(post("/api/v1/transfers")
                             .header(HttpHeaders.AUTHORIZATION, "Bearer " + senderToken)
@@ -238,7 +245,8 @@ class FraudVelocityFailClosedTest extends IntegrationTestSupport {
                                 """.formatted(srcWalletId, dstWalletId)))
                 .andExpect(status().is(422));
 
-        // Compensating Lua release must clear the aborted reservation so a valid 500.00 transfer works and only 500.00 is tracked
+        // Compensating Lua release must clear the aborted daily amount reservation
+        // while keeping the hourly attempt count burned (prevents unlimited 422 balance-probing).
         mockMvc.perform(post("/api/v1/transfers")
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + senderToken)
                         .header("Idempotency-Key", UUID.randomUUID().toString())
@@ -254,9 +262,48 @@ class FraudVelocityFailClosedTest extends IntegrationTestSupport {
                                 """.formatted(srcWalletId, dstWalletId)))
                 .andExpect(status().isCreated());
 
+        Instant now = Instant.now();
+        long epochHour = now.getEpochSecond() / 3600L;
+        long epochDay = now.getEpochSecond() / 86400L;
         String dailyMinorUnits = stringRedisTemplate.opsForValue()
-                .get("fraud:vel:daily:" + senderId + ":NGN");
+                .get(RedisVelocityLimiter.dailyBucketKey(senderId, CurrencyCode.NGN, epochDay));
+        String hourlyCount = stringRedisTemplate.opsForValue()
+                .get(RedisVelocityLimiter.hourlyBucketKey(senderId, CurrencyCode.NGN, epochHour));
         assertThat(dailyMinorUnits).isEqualTo("50000");
+        assertThat(hourlyCount).isEqualTo("2");
+    }
+
+    @Test
+    void releaseReservationIsIdempotentAndIsolatedToOriginalUtcBucket() {
+        UUID actorId = UUID.randomUUID();
+        Instant yesterday = Instant.ofEpochSecond((Instant.now().getEpochSecond() / 86400L - 1L) * 86400L + 100L);
+        Instant today = Instant.ofEpochSecond((Instant.now().getEpochSecond() / 86400L) * 86400L + 100L);
+
+        VelocityReservation yesterdayRes = redisVelocityLimiter.reserveTransferAt(
+                actorId, KycTier.TIER_1, new BigDecimal("400.00"), CurrencyCode.NGN, yesterday);
+        VelocityReservation todayRes1 = redisVelocityLimiter.reserveTransferAt(
+                actorId, KycTier.TIER_1, new BigDecimal("1000.00"), CurrencyCode.NGN, today);
+        redisVelocityLimiter.reserveTransferAt(
+                actorId, KycTier.TIER_1, new BigDecimal("500.00"), CurrencyCode.NGN, today);
+
+        // Simulate yesterday's key having expired before a stalled worker executes release.
+        stringRedisTemplate.delete(yesterdayRes.dailyBucketKey());
+        redisVelocityLimiter.releaseReservation(yesterdayRes);
+
+        // Today's bucket MUST remain completely untouched (1500.00 NGN = 150000 kobo).
+        String todayKey = RedisVelocityLimiter.dailyBucketKey(
+                actorId, CurrencyCode.NGN, today.getEpochSecond() / 86400L);
+        assertThat(stringRedisTemplate.opsForValue().get(todayKey)).isEqualTo("150000");
+
+        // Double-releasing todayRes1 must subtract 1000.00 NGN ONLY once (leaving 500.00 NGN = 50000 kobo).
+        redisVelocityLimiter.releaseReservation(todayRes1);
+        redisVelocityLimiter.releaseReservation(todayRes1);
+        assertThat(stringRedisTemplate.opsForValue().get(todayKey)).isEqualTo("50000");
+
+        // Hourly count for today must remain 2 (neither release refunds attempt count).
+        String todayHourKey = RedisVelocityLimiter.hourlyBucketKey(
+                actorId, CurrencyCode.NGN, today.getEpochSecond() / 3600L);
+        assertThat(stringRedisTemplate.opsForValue().get(todayHourKey)).isEqualTo("2");
     }
 
     private UUID register(String email, String password) throws Exception {
@@ -294,12 +341,15 @@ class FraudVelocityFailClosedTest extends IntegrationTestSupport {
     }
 
     private void fundWallet(String tellerToken, long walletId, String amount) throws Exception {
+        String refId = "FUND-" + UUID.randomUUID();
+        UUID approvalId = createApprovedWalletFund(
+                mockMvc, jsonMapper, jdbcTemplate, tellerToken, walletId, amount, "NGN", refId);
         mockMvc.perform(post("/api/v1/wallets/" + walletId + "/fund")
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + tellerToken)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"amount":%s,"currency":"NGN","referenceId":"FUND-%s"}
-                                """.formatted(amount, UUID.randomUUID())))
+                                {"amount":%s,"currency":"NGN","referenceId":"%s","approvalId":"%s"}
+                                """.formatted(amount, refId, approvalId)))
                 .andExpect(status().isOk());
     }
 }

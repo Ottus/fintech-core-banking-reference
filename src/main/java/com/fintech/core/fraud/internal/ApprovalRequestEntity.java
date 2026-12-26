@@ -49,6 +49,9 @@ public class ApprovalRequestEntity {
     @Column(name = "decided_at")
     private Instant decidedAt;
 
+    @Column(name = "consumed_at")
+    private Instant consumedAt;
+
     protected ApprovalRequestEntity() {
     }
 
@@ -121,5 +124,13 @@ public class ApprovalRequestEntity {
 
     public void setDecidedAt(Instant decidedAt) {
         this.decidedAt = decidedAt;
+    }
+
+    public Instant getConsumedAt() {
+        return consumedAt;
+    }
+
+    public void setConsumedAt(Instant consumedAt) {
+        this.consumedAt = consumedAt;
     }
 }

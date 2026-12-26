@@ -213,6 +213,20 @@ public class TransferService implements TransferPublicApi {
                 serializeJson(auditPayload));
     }
 
+    @Override
+    @Transactional(readOnly = true)
+    public void verifyNipSettlementAmount(UUID transferId, BigDecimal amount, com.fintech.core.shared.CurrencyCode currency) {
+        if (transferId == null || amount == null || currency == null || amount.signum() <= 0) {
+            throw new BadRequestException("Invalid settlement amount verification input");
+        }
+        TransferEntity transfer = transferRepository.findById(transferId)
+                .orElseThrow(() -> new BadRequestException("Transfer not found: " + transferId));
+        if (transfer.getCurrency() != currency || transfer.getAmount().compareTo(amount) != 0) {
+            throw new IdempotencyConflictException(
+                    "NIP webhook amount/currency mismatch for transfer " + transferId);
+        }
+    }
+
     private TransferResponse executeInternal(
             AuthenticatedActor actor,
             String idempotencyKey,

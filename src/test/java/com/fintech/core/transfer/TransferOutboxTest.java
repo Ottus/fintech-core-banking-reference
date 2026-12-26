@@ -50,6 +50,9 @@ class TransferOutboxTest extends IntegrationTestSupport {
     @Autowired
     private OutboxRelayService outboxRelayService;
 
+    @Autowired
+    private org.springframework.amqp.rabbit.core.RabbitTemplate rabbitTemplate;
+
     @Test
     void nipOutboundCommitsDebitPendingTransferOutboxAndEventPublicationAtomicallyEvenIfDownstreamFails()
             throws Exception {
@@ -153,7 +156,21 @@ class TransferOutboxTest extends IntegrationTestSupport {
                     String.class, syntheticOutboxId);
             assertThat(syntheticStatus).isEqualTo("PUBLISHED");
 
-            // 4. Spring Modulith event_publication persisted atomically
+        // Verify real RabbitMQ delivery of the synthetic outbox row (drain any earlier test messages first)
+        boolean seenSynthetic = false;
+        long deadline = System.currentTimeMillis() + 5000L;
+        while (System.currentTimeMillis() < deadline) {
+            org.springframework.amqp.core.Message brokerMessage = rabbitTemplate.receive(
+                    com.fintech.core.transfer.internal.RabbitOutboxConfig.OUTBOX_QUEUE, 500L);
+            if (brokerMessage == null) {
+                continue;
+            }
+            if (syntheticOutboxId.toString().equals(brokerMessage.getMessageProperties().getMessageId())) {
+                seenSynthetic = true;
+                break;
+            }
+        }
+        assertThat(seenSynthetic).isTrue();
             Integer publicationCount = jdbcTemplate.queryForObject("""
                     SELECT (
                         (SELECT COUNT(*) FROM public.event_publication WHERE serialized_event LIKE ?)
@@ -203,12 +220,15 @@ class TransferOutboxTest extends IntegrationTestSupport {
     }
 
     private void fundWallet(String tellerToken, long walletId, String amount) throws Exception {
+        String refId = "FUND-" + UUID.randomUUID();
+        UUID approvalId = createApprovedWalletFund(
+                mockMvc, jsonMapper, jdbcTemplate, tellerToken, walletId, amount, "NGN", refId);
         mockMvc.perform(post("/api/v1/wallets/" + walletId + "/fund")
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + tellerToken)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"amount":%s,"currency":"NGN","referenceId":"FUND-%s"}
-                                """.formatted(amount, UUID.randomUUID())))
+                                {"amount":%s,"currency":"NGN","referenceId":"%s","approvalId":"%s"}
+                                """.formatted(amount, refId, approvalId)))
                 .andExpect(status().isOk());
     }
 }

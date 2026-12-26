@@ -93,12 +93,23 @@ class WebhookHmacSecurityTest extends IntegrationTestSupport {
         awaitTransferStatus(transferId, "PENDING_RECONCILIATION");
 
         String webhookEventId = "wh-evt-" + UUID.randomUUID();
+        String tamperedBody = """
+                {"webhookEventId":"wh-tampered-%s","transferId":"%s","nipSessionId":"NIP-WH-001","status":"SUCCESS","amount":999.00,"currency":"NGN","reason":"Tampered"}
+                """.formatted(UUID.randomUUID(), transferId).trim();
+        long freshTs = Instant.now().getEpochSecond();
+        String tamperedSig = signHmac(webhookSecret, freshTs + "." + tamperedBody);
+        mockMvc.perform(post("/api/v1/payments/webhooks/nip")
+                        .header("X-Nip-Timestamp", String.valueOf(freshTs))
+                        .header("X-Nip-Signature", tamperedSig)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(tamperedBody))
+                .andExpect(status().isConflict());
+
         String rawBody = """
-                {"webhookEventId":"%s","transferId":"%s","nipSessionId":"NIP-WH-001","status":"SUCCESS","reason":"Settled"}
+                {"webhookEventId":"%s","transferId":"%s","nipSessionId":"NIP-WH-001","status":"SUCCESS","amount":100.00,"currency":"NGN","reason":"Settled"}
                 """.formatted(webhookEventId, transferId).trim();
 
         // 1. Forged HMAC -> 401
-        long freshTs = Instant.now().getEpochSecond();
         mockMvc.perform(post("/api/v1/payments/webhooks/nip")
                         .header("X-Nip-Timestamp", String.valueOf(freshTs))
                         .header("X-Nip-Signature", "0".repeat(64))
@@ -213,12 +224,15 @@ class WebhookHmacSecurityTest extends IntegrationTestSupport {
     }
 
     private void fundWallet(String tellerToken, long walletId, String amount) throws Exception {
+        String refId = "FUND-" + UUID.randomUUID();
+        UUID approvalId = createApprovedWalletFund(
+                mockMvc, jsonMapper, jdbcTemplate, tellerToken, walletId, amount, "NGN", refId);
         mockMvc.perform(post("/api/v1/wallets/" + walletId + "/fund")
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + tellerToken)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"amount":%s,"currency":"NGN","referenceId":"FUND-%s"}
-                                """.formatted(amount, UUID.randomUUID())))
+                                {"amount":%s,"currency":"NGN","referenceId":"%s","approvalId":"%s"}
+                                """.formatted(amount, refId, approvalId)))
                 .andExpect(status().isOk());
     }
 }

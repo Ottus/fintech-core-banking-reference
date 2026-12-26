@@ -137,6 +137,19 @@ class MakerCheckerIntegrationTest extends IntegrationTestSupport {
         mockMvc.perform(post("/api/v1/approvals/" + expiredApprovalId + "/approve")
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + admin2Token))
                 .andExpect(status().isConflict());
+
+        // 6. Unknown actionType is rejected by allowlist with 400 Bad Request
+        mockMvc.perform(post("/api/v1/approvals")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + admin1Token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "actionType": "ARBITRARY_BYPASS",
+                                  "targetId": "%d",
+                                  "payloadJson": "{}"
+                                }
+                                """.formatted(walletId)))
+                .andExpect(status().isBadRequest());
     }
 
     private void awaitWalletStatus(long walletId, String expected) throws InterruptedException {
