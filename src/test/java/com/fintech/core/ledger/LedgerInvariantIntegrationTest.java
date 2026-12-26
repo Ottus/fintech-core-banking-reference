@@ -3,6 +3,7 @@ package com.fintech.core.ledger;
 import com.fintech.core.IntegrationTestSupport;
 import com.fintech.core.shared.CurrencyCode;
 import com.fintech.core.shared.DomainExceptions.BadRequestException;
+import com.fintech.core.shared.DomainExceptions.IdempotencyConflictException;
 import com.fintech.core.shared.DomainExceptions.InsufficientFundsException;
 import com.fintech.core.shared.Money;
 import org.junit.jupiter.api.Test;
@@ -223,6 +224,30 @@ class LedgerInvariantIntegrationTest extends IntegrationTestSupport {
                 BigDecimal.class,
                 ledgerAccountId);
         assertThat(dbWalletBalance).isEqualByComparingTo(dbLedgerBalance);
+    }
+
+    @Test
+    void duplicateReferenceIdAndJournalTypeIsRejected() {
+        UUID settlementId = ledgerPublicApi.getSystemAccountId("SETTLEMENT_MAIN_NGN");
+        UUID liabilityId = ledgerPublicApi.createLedgerAccount(
+                "TEST_DEDUP_" + UUID.randomUUID(),
+                AccountClass.LIABILITY,
+                CurrencyCode.NGN,
+                false);
+        String refId = "FEE-" + UUID.randomUUID();
+        PostingCommand command = new PostingCommand(
+                refId,
+                "FEE",
+                "Duplicate journal guard test",
+                List.of(
+                        new JournalLine(settlementId, EntryType.DEBIT, Money.ofPositive("25.00", CurrencyCode.NGN)),
+                        new JournalLine(liabilityId, EntryType.CREDIT, Money.ofPositive("25.00", CurrencyCode.NGN))));
+
+        ledgerPublicApi.postBalancedJournal(command);
+
+        assertThatThrownBy(() -> ledgerPublicApi.postBalancedJournal(command))
+                .isInstanceOf(IdempotencyConflictException.class);
+        assertThat(ledgerPublicApi.getLedgerBalance(liabilityId)).isEqualByComparingTo("25.0000");
     }
 
     private UUID registerAndGetUserId(String email, String password) throws Exception {

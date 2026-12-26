@@ -189,7 +189,12 @@ public class LedgerService implements LedgerPublicApi {
                 currency,
                 description,
                 now);
-        journalRepository.saveAndFlush(journal);
+        try {
+            journalRepository.saveAndFlush(journal);
+        } catch (DataIntegrityViolationException ex) {
+            throw new IdempotencyConflictException(
+                    "Duplicate journal for reference_id and journal_type");
+        }
 
         List<LedgerEntryEntity> entries = new ArrayList<>(lines.size());
         for (JournalLine line : lines) {
