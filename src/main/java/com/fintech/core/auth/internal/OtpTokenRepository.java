@@ -19,6 +19,7 @@ public interface OtpTokenRepository extends JpaRepository<OtpTokenEntity, UUID> 
             WHERE id = :id
               AND user_id = :userId
               AND code_hash = :codeHash
+              AND (bound_payload_hash IS NULL OR bound_payload_hash = :boundPayloadHash)
               AND used_at IS NULL
               AND expires_at > now()
               AND attempts < 5
@@ -26,7 +27,8 @@ public interface OtpTokenRepository extends JpaRepository<OtpTokenEntity, UUID> 
     int consumeValidOtp(
             @Param("id") UUID id,
             @Param("userId") UUID userId,
-            @Param("codeHash") String codeHash);
+            @Param("codeHash") String codeHash,
+            @Param("boundPayloadHash") String boundPayloadHash);
 
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Query(nativeQuery = true, value = """

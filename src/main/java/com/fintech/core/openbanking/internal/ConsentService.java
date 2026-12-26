@@ -116,7 +116,7 @@ public class ConsentService {
             throw new ResourceForbiddenException("Access denied");
         }
 
-        ConsentEntity entity = consentRepository.findById(consentId)
+        ConsentEntity entity = consentRepository.findByIdForUpdate(consentId)
                 .orElseThrow(() -> new ResourceForbiddenException("Access denied"));
 
         boolean isAdmin = actor.role() == Role.ADMIN;
@@ -176,6 +176,9 @@ public class ConsentService {
         if (consent.getStatus() != ConsentStatus.GRANTED || !consent.getExpiresAt().isAfter(now)) {
             throw new ResourceForbiddenException("Access denied");
         }
+        if (!hasScope(consent.getScopes(), "accounts:read")) {
+            throw new ResourceForbiddenException("Access denied");
+        }
 
         ProviderAccountProjection projection = openBankingProvider.fetchMaskedAccountSummary(
                 wallet,
@@ -197,6 +200,18 @@ public class ConsentService {
                 wallet.status().name(),
                 wallet.kycTier().name(),
                 now);
+    }
+
+    private static boolean hasScope(String scopes, String requiredScope) {
+        if (scopes == null || scopes.isBlank()) {
+            return false;
+        }
+        for (String token : scopes.trim().split("\\s+")) {
+            if (requiredScope.equals(token)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private String serializeAuditPayload(Map<String, Object> payload) {

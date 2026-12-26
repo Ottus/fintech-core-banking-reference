@@ -224,14 +224,19 @@ public class AuditChainService implements AuditPublicApi {
             String action,
             String payloadHash,
             Instant occurredAt) {
-        String canonical = prevHash
-                + "|" + shardKey
-                + "|" + shardSeq
-                + "|" + actorId
-                + "|" + action
-                + "|" + payloadHash
-                + "|" + DateTimeFormatter.ISO_INSTANT.format(occurredAt.truncatedTo(ChronoUnit.MICROS));
+        String ts = DateTimeFormatter.ISO_INSTANT.format(occurredAt.truncatedTo(ChronoUnit.MICROS));
+        String canonical = lp(prevHash)
+                + lp(shardKey)
+                + lp(Long.toString(shardSeq))
+                + lp(actorId)
+                + lp(action)
+                + lp(payloadHash)
+                + lp(ts);
         return sha256Hex(canonical);
+    }
+
+    private static String lp(String value) {
+        return value.length() + ":" + value + "|";
     }
 
     static String sha256Hex(String value) {

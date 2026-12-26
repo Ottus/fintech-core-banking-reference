@@ -185,6 +185,54 @@ class AuthModuleIntegrationTest extends IntegrationTestSupport {
     }
 
     @Test
+    void stepUpOtpRejectsSwappedBoundPayload() throws Exception {
+        String email = "otp-bound-" + UUID.randomUUID() + "@fintech.ng";
+        String password = "StrongPassword123!";
+        mockMvc.perform(post("/api/v1/auth/register")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"email":"%s","password":"%s","nin":"12345678901"}
+                                """.formatted(email, password)))
+                .andExpect(status().isCreated());
+        String accessToken = jsonMapper.readTree(mockMvc.perform(post("/api/v1/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"email":"%s","password":"%s"}
+                                """.formatted(email, password)))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString()).get("accessToken").asText();
+
+        JsonNode otpJson = jsonMapper.readTree(mockMvc.perform(post("/api/v1/auth/step-up/otp")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + accessToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"purpose":"HIGH_VALUE_TRANSFER","boundPayload":"5000.00:MOM"}
+                                """))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString());
+        String otpId = otpJson.get("otpId").asText();
+        String code = otpJson.get("devCode").asText();
+
+        // Tampered payload rejected
+        mockMvc.perform(post("/api/v1/auth/step-up/otp/verify")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + accessToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"otpId":"%s","code":"%s","boundPayload":"195000.00:ATTACKER"}
+                                """.formatted(otpId, code)))
+                .andExpect(status().isForbidden());
+
+        // Original bound payload succeeds
+        mockMvc.perform(post("/api/v1/auth/step-up/otp/verify")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + accessToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"otpId":"%s","code":"%s","boundPayload":"5000.00:MOM"}
+                                """.formatted(otpId, code)))
+                .andExpect(status().isOk());
+    }
+
+    @Test
     void requireVerifiedNinEnforcesNinStatus() throws Exception {
         String verifiedEmail = "nin-ok-" + UUID.randomUUID() + "@fintech.ng";
         MvcResult verifiedRes = mockMvc.perform(post("/api/v1/auth/register")

@@ -99,8 +99,10 @@ public class AuthService implements AuthPublicApi {
             if (!trimmedNin.matches("^\\d{11}$")) {
                 throw new BadRequestException("NIN must be exactly 11 digits");
             }
-            ninBlindIndex = hmacSha256Hex(jwtProperties.getNinHmacSecret(), trimmedNin);
-            ninEncrypted = encryptNin(jwtProperties.getNinHmacSecret(), trimmedNin);
+            byte[] blindIndexKey = deriveSubkey(jwtProperties.getNinHmacSecret(), "nin-blind-index-v1");
+            byte[] encKey = deriveSubkey(jwtProperties.getNinHmacSecret(), "nin-aes-gcm-v1");
+            ninBlindIndex = hmacSha256Hex(blindIndexKey, trimmedNin);
+            ninEncrypted = encryptNin(encKey, trimmedNin);
             ninStatus = NinStatus.VERIFIED;
         }
 
@@ -262,7 +264,10 @@ public class AuthService implements AuthPublicApi {
     @Transactional
     public OtpVerifyResponse verifyStepUpOtp(UUID userId, OtpVerifyRequest request) {
         String codeHash = sha256Hex(request.code().trim());
-        int updated = otpTokenRepository.consumeValidOtp(request.otpId(), userId, codeHash);
+        String boundPayloadHash = (request.boundPayload() != null && !request.boundPayload().isBlank())
+                ? sha256Hex(request.boundPayload())
+                : null;
+        int updated = otpTokenRepository.consumeValidOtp(request.otpId(), userId, codeHash, boundPayloadHash);
         if (updated == 1) {
             return new OtpVerifyResponse(request.otpId(), true);
         }
@@ -278,6 +283,13 @@ public class AuthService implements AuthPublicApi {
                 || !existing.getExpiresAt().isAfter(Instant.now())
                 || existing.getAttempts() >= 5) {
             throw new IdempotencyConflictException("OTP challenge already used, expired, or locked");
+        }
+        if (existing.getBoundPayloadHash() != null
+                && (boundPayloadHash == null
+                || !MessageDigest.isEqual(
+                existing.getBoundPayloadHash().trim().getBytes(StandardCharsets.UTF_8),
+                boundPayloadHash.getBytes(StandardCharsets.UTF_8)))) {
+            throw new ResourceForbiddenException("OTP bound payload mismatch");
         }
         throw new BadCredentialsException("Invalid OTP code");
     }
@@ -339,10 +351,21 @@ public class AuthService implements AuthPublicApi {
         }
     }
 
-    private static String hmacSha256Hex(String secret, String data) {
+    private static byte[] deriveSubkey(String masterSecret, String purpose) {
         try {
             Mac mac = Mac.getInstance("HmacSHA256");
-            SecretKeySpec keySpec = new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256");
+            SecretKeySpec keySpec = new SecretKeySpec(masterSecret.getBytes(StandardCharsets.UTF_8), "HmacSHA256");
+            mac.init(keySpec);
+            return mac.doFinal(purpose.getBytes(StandardCharsets.UTF_8));
+        } catch (GeneralSecurityException ex) {
+            throw new IllegalStateException("HKDF/HMAC subkey derivation failure", ex);
+        }
+    }
+
+    private static String hmacSha256Hex(byte[] key, String data) {
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            SecretKeySpec keySpec = new SecretKeySpec(key, "HmacSHA256");
             mac.init(keySpec);
             return HEX.formatHex(mac.doFinal(data.getBytes(StandardCharsets.UTF_8)));
         } catch (GeneralSecurityException ex) {
@@ -350,10 +373,8 @@ public class AuthService implements AuthPublicApi {
         }
     }
 
-    private static String encryptNin(String secret, String nin) {
+    private static String encryptNin(byte[] aesKeyBytes, String nin) {
         try {
-            MessageDigest sha256 = MessageDigest.getInstance("SHA-256");
-            byte[] aesKeyBytes = sha256.digest(secret.getBytes(StandardCharsets.UTF_8));
             SecretKeySpec keySpec = new SecretKeySpec(aesKeyBytes, "AES");
             byte[] iv = new byte[GCM_IV_LENGTH];
             SECURE_RANDOM.nextBytes(iv);

@@ -62,7 +62,8 @@ public final class AuthDtos {
 
     public record OtpVerifyRequest(
             @NotNull UUID otpId,
-            @NotBlank String code) {
+            @NotBlank String code,
+            String boundPayload) {
     }
 
     public record OtpVerifyResponse(
