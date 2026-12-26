@@ -19,6 +19,7 @@ import org.springframework.web.bind.MissingRequestHeaderException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
+import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 @RestControllerAdvice
 public class GlobalExceptionHandler {
@@ -68,6 +69,11 @@ public class GlobalExceptionHandler {
         log.warn("Service unavailable correlationId={} reason={}",
                 safeCorrelationId(), PiiMasker.sanitizeLog(ex.getMessage()));
         return problem(HttpStatus.SERVICE_UNAVAILABLE, "Service Unavailable", "Service temporarily unavailable");
+    }
+
+    @ExceptionHandler(NoResourceFoundException.class)
+    public ProblemDetail handleNotFound(NoResourceFoundException ex) {
+        return problem(HttpStatus.NOT_FOUND, "Not Found", "Resource not found");
     }
 
     @ExceptionHandler(Exception.class)
