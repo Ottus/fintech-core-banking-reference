@@ -1,8 +1,8 @@
 # fintech-core-banking
 
-Production-grade **modular-monolith core-banking backend** built with **Java 25 LTS**, **Spring Boot 4.1.4**, **Spring Modulith 2.1.3**, **PostgreSQL 16** (100% Flyway DDL ownership, zero H2), **Redis 7**, and **RabbitMQ 3.13**.
+**Production-patterned modular-monolith core-banking reference backend** built with **Java 25 LTS**, **Spring Boot 4.1.4**, **Spring Modulith 2.1.3**, **PostgreSQL 16** (100% Flyway DDL ownership, zero H2), **Redis 7**, and **RabbitMQ 3.13**.
 
-Designed around strict double-entry ledger math, deterministic concurrency control, zero-trust module & schema isolation, asymmetric `RS256` authentication, and **Central Bank of Nigeria (CBN) 2026–2027** regulatory readiness.
+Designed to model strict double-entry ledger math, deterministic concurrency control, zero-trust module & schema isolation, asymmetric `RS256` authentication, and selected **Central Bank of Nigeria (CBN) 2026–2027** engineering controls. **This repository is not a licensed bank, not legally certified as "CBN-compliant," and omits live regulated integrations listed in Section 6.**
 
 ---
 
@@ -70,8 +70,9 @@ Compile-time module boundaries and acyclic dependencies are enforced in CI via `
 - **Service-Layer Anti-Enumeration BOLA:** Cross-owner and non-existent IDs on `/api/v1/wallets/{id}`, `/api/v1/transfers/{id}`, `/api/v1/transfers` (`sourceWalletId`), and `/api/v1/openbanking/**` uniformly return `403 Forbidden`.
 - **Append-Only Double-Entry Ledger:** `ledger.forbid_mutation()` (`BEFORE UPDATE OR DELETE` trigger) prevents mutations on `ledger.ledger_entries`, `ledger.journals`, and `audit.audit_logs`. `CONSTRAINT TRIGGER trg_journal_zero_sum DEFERRABLE INITIALLY DEFERRED` asserts `SUM(DEBIT) - SUM(CREDIT) = 0` per `(journal_id, currency)` at `COMMIT`. `app_runtime_role` has zero DDL and zero `UPDATE`/`DELETE`/`TRUNCATE` privileges on append-only tables.
 - **Deterministic Ascending-ID Locking:** Wallets (`min(src, dst)` -> `max(src, dst)`) and ledger accounts (ascending `UUID`) are locked `FOR UPDATE` prior to balance/status validation, eliminating TOCTOU double-spends and AB/BA deadlocks (`lock_timeout = '3s'`, `statement_timeout = '5s'`).
-- **Scoped 3-Layer Idempotency:** `UNIQUE NULLS NOT DISTINCT (actor_id, idempotency_key)` with `INSERT ... ON CONFLICT DO NOTHING` in `REQUIRES_NEW`, SHA-256 request payload validation (`409` on mismatch), lease expiry recovery (`pending_expires_at`), and `RETRYABLE` release on transient pre-commit `503` failures.
-- **Transactional Outbox & TSQ Reversal:** Outbound transfers commit `DEBIT sender / CREDIT NIP_SUSPENSE_CLEARING_NGN` + `outbox_events` + `event_publication` atomically before external NIP calls. Ambiguous timeouts move to `PENDING_RECONCILIATION` for TSQ polling; confirmed failures post a new reversing double-entry journal (`FAILED_REFUNDED`).
+- **Scoped 3-Layer Idempotency:** `UNIQUE NULLS NOT DISTINCT (actor_id, idempotency_key)` with `INSERT ... ON CONFLICT DO NOTHING` in `REQUIRES_NEW`, SHA-256 request payload validation (`409` on mismatch including on `RETRYABLE` / expired leases), per-claim UUID fencing tokens (`claim_token`) preventing stale workers from overwriting reclaimed claims, lease expiry recovery (`pending_expires_at`), and `RETRYABLE` release on transient pre-commit `503` failures.
+- **Ledger Deduplication:** `UNIQUE (reference_id, journal_type)` (`uq_journals_reference_type`) prevents duplicate postings even if a new caller module retries directly against `LedgerPublicApi`.
+- **Transactional Outbox & TSQ Reversal:** Outbound transfers commit `DEBIT sender / CREDIT NIP_SUSPENSE_CLEARING_NGN` + `event_publication` atomically before external NIP calls. Retries on an existing `nip_transactions` row never re-dispatch outbound NIP debits — ambiguous timeouts move to `PENDING_RECONCILIATION` for capped TSQ polling (`MAX_TSQ_ATTEMPTS = 20`, then manual-review audit escalation); confirmed failures post a new reversing double-entry journal (`FAILED_REFUNDED`).
 - **SSRF & Webhook Hardening:** Outbound `RestClient` uses `JdkClientHttpRequestFactory` (`redirects: dont-follow`) with `InetAddressFilter.externalAddresses()` across all profiles. NIP webhooks validate `X-Nip-Timestamp` (`±300s`), constant-time `MessageDigest.isEqual` HMAC-SHA256 over `timestamp + "." + rawBodyBytes`, and `webhook_event_id` uniqueness (`409` on replay).
 - **Fail-Closed Velocity & Maker-Checker SoD:** Redis Lua scripts enforce CBN KYC tier hourly/daily caps and fail closed (`503`) on Redis outage/timeout. Staff approvals enforce `maker_id <> checker_id` in both Java and PostgreSQL `CHECK` constraints.
 - **Tamper-Evident Audit & Safe Exports:** Sharded SHA-256 hash chain (`INSERT ... ON CONFLICT DO NOTHING` + `FOR UPDATE` head lock) + `SafeCsvExporter` neutralizing `=`, `+`, `-`, `@`, `\t`, `\r` formula prefixes.
@@ -137,3 +138,21 @@ docker run --rm --entrypoint id fintech-core-banking:local
 - [`docs/adr/003-nigeria-cbn-2027-readiness.md`](docs/adr/003-nigeria-cbn-2027-readiness.md) — CBN 2024–2027 regulatory controls, Data Localisation, Automated AML/`goAML`, ISO 20022/NPS, NDPA 2023, and FAPI 2.0 Keycloak roadmap
 - [`docs/runbooks/pitr-failover.md`](docs/runbooks/pitr-failover.md) — CS3306-01 Unit 6 & CBN Data Localisation PITR, WORM `pgBackRest`/`WAL-G`, Multi-AZ quorum (`RPO=0`, `RTO<=30s`), and side-by-side restore procedure
 - [`docs/runbooks/incident-response-72h.md`](docs/runbooks/incident-response-72h.md) — CBN CSAT / NDPA 2023 72-hour escalation matrix, NIP kill-switch, refresh-family mass revocation, and `audit.audit_logs` hash-chain forensics
+
+---
+
+## 6. Scope Limits, Simulated Components & Non-Claims
+
+To keep claims strictly honest against what is actually implemented and tested:
+
+### What This Repository **Is Not**
+- **Not a licensed financial institution or legally "CBN-compliant" platform.** Operational controls in code (double-entry math, reconciliation, audit hash chains, NIN gating) do **not** confer banking/PSSP licensing, trust-account legal structure, or regulatory approval.
+- **Not a live payment switch or open-banking gateway.** `MockNipAdapter` and `MockMonoAdapter` are in-process simulators — there is no live NIBSS NIP/ISO 20022/mTLS/jPOS connection, sponsor-bank integration, or live Mono API traffic.
+- **Not production-deployed infrastructure.** Cloud data residency (Nigeria-hosted primary, backups, DR, logs), Multi-AZ quorum, hardware HSM/KMS, external WORM SIEM shipping, Keycloak / FAPI 2.0 AuthZ server, and NDPA 2023 DPIA/DPO governance are documented in ADRs/runbooks only.
+
+### Known Simulated Parts & Open Engineering Backlog
+- **`OutboxRelayService` (`transfer.outbox_events`) is a local state/log relay stub** — it logs at `DEBUG` and marks rows `PUBLISHED` without publishing to an external broker. Actual in-process async delivery runs through Spring Modulith's `public.event_publication` registry.
+- **Single-JVM hot-wallet optimization:** `IdempotencyCoordinator`'s 1,024-stripe `ReentrantLock` array only reduces DB contention on one pod; multi-pod correctness relies strictly on PostgreSQL `FOR UPDATE` + ascending IDs.
+- **Multi-pod TSQ & webhook gaps (backlog):** `NipTransactionRepository.findDueForTsq` does not yet use `FOR UPDATE SKIP LOCKED` across multiple app pods, and `NipWebhookPayload` does not yet cross-check `amount`/`currency` against `transfer.transfers`.
+- **Ledger trigger & lock trade-offs (backlog):** `ledger.check_journal_zero_sum()` executes `FOR EACH ROW` (`O(N^2)` for large multi-line batch journals) and relies on Java rather than SQL to verify `ledger_entries.currency = ledger_accounts.currency`; `auditPublicApi.appendAuditEvent(...)` runs synchronously inside the ledger transaction (holding row locks while updating `audit_chain_heads`).
+- **Compensating Redis velocity release is best-effort:** Failed pre-commit transfers invoke a Lua `DECR`/`DECRBY` release script (clamped to `>= 0`). If Redis itself is unreachable during cleanup, the warning is logged without masking the original `422`/`400`/`503` response.
