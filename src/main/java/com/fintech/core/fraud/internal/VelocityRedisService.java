@@ -32,4 +32,11 @@ class VelocityRedisService {
                 hourlyWindowSeconds,
                 dailyWindowSeconds);
     }
+
+    Long executeReleaseScript(
+            DefaultRedisScript<Long> script,
+            List<String> keys,
+            String txAmountMinorUnits) {
+        return stringRedisTemplate.execute(script, keys, txAmountMinorUnits);
+    }
 }

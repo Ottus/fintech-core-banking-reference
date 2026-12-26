@@ -43,6 +43,10 @@ public class TransferGuardService {
         fraudCheckApi.evaluateTransfer(actorId, kycTier, amount, currency);
     }
 
+    public void releaseVelocityReservation(UUID actorId, BigDecimal amount, CurrencyCode currency) {
+        fraudCheckApi.releaseReservation(actorId, amount, currency);
+    }
+
     public String serializeResponse(TransferResponse response) {
         return jsonMapper.writeValueAsString(response);
     }

@@ -75,6 +75,8 @@ public class IdempotencyCoordinator {
             return TransferOutcome.replay(claim.httpStatus(), claim.responseSnapshot());
         }
 
+        UUID claimToken = claim.claimToken();
+        boolean velocityReserved = false;
         boolean transferCommitted = false;
         boolean handled = false;
         try {
@@ -84,6 +86,7 @@ public class IdempotencyCoordinator {
                     sourceWallet.kycTier(),
                     normalizedMoney.amount(),
                     request.currency());
+            velocityReserved = true;
 
             TransferResponse response = executeWithWalletStripeLock(actor, idempotencyKey, request, normalizedMoney);
             transferCommitted = true;
@@ -92,7 +95,7 @@ public class IdempotencyCoordinator {
                     ? HttpStatus.CREATED.value()
                     : HttpStatus.ACCEPTED.value();
             String snapshotJson = transferGuardService.serializeResponse(response);
-            markCompletedWithRetry(actor.userId(), idempotencyKey, httpStatus, snapshotJson);
+            markCompletedWithRetry(actor.userId(), idempotencyKey, claimToken, httpStatus, snapshotJson);
             handled = true;
             return TransferOutcome.fresh(httpStatus, response);
         } catch (InsufficientFundsException ex) {
@@ -100,6 +103,7 @@ public class IdempotencyCoordinator {
                 idempotencyService.markFailedTerminal(
                         actor.userId(),
                         idempotencyKey,
+                        claimToken,
                         422,
                         transferGuardService.serializeProblem(422, "Unprocessable Entity", PiiMasker.sanitizeLog(ex.getMessage())));
             }
@@ -110,6 +114,7 @@ public class IdempotencyCoordinator {
                 idempotencyService.markFailedTerminal(
                         actor.userId(),
                         idempotencyKey,
+                        claimToken,
                         HttpStatus.BAD_REQUEST.value(),
                         transferGuardService.serializeProblem(400, "Bad Request", PiiMasker.sanitizeLog(ex.getMessage())));
             }
@@ -120,6 +125,7 @@ public class IdempotencyCoordinator {
                 idempotencyService.markFailedTerminal(
                         actor.userId(),
                         idempotencyKey,
+                        claimToken,
                         HttpStatus.FORBIDDEN.value(),
                         transferGuardService.serializeProblem(403, "Forbidden", "Access denied"));
             }
@@ -130,6 +136,7 @@ public class IdempotencyCoordinator {
                 idempotencyService.markFailedTerminal(
                         actor.userId(),
                         idempotencyKey,
+                        claimToken,
                         HttpStatus.CONFLICT.value(),
                         transferGuardService.serializeProblem(409, "Conflict", PiiMasker.sanitizeLog(ex.getMessage())));
             }
@@ -137,28 +144,35 @@ public class IdempotencyCoordinator {
             throw ex;
         } catch (ServiceUnavailableException ex) {
             if (!transferCommitted) {
-                idempotencyService.releaseRetryableClaim(actor.userId(), idempotencyKey);
+                idempotencyService.releaseRetryableClaim(actor.userId(), idempotencyKey, claimToken);
             }
             handled = true;
             throw ex;
         } catch (TransientDataAccessException | DataAccessResourceFailureException ex) {
             if (!transferCommitted) {
-                idempotencyService.releaseRetryableClaim(actor.userId(), idempotencyKey);
+                idempotencyService.releaseRetryableClaim(actor.userId(), idempotencyKey, claimToken);
             }
             handled = true;
             throw new ServiceUnavailableException("Service temporarily unavailable; safe to retry", ex);
         } finally {
+            if (velocityReserved && !transferCommitted) {
+                transferGuardService.releaseVelocityReservation(
+                        actor.userId(),
+                        normalizedMoney.amount(),
+                        request.currency());
+            }
             if (!handled && !transferCommitted) {
-                idempotencyService.releaseRetryableClaim(actor.userId(), idempotencyKey);
+                idempotencyService.releaseRetryableClaim(actor.userId(), idempotencyKey, claimToken);
             }
         }
     }
 
-    private void markCompletedWithRetry(UUID actorId, String idempotencyKey, int httpStatus, String snapshotJson) {
+    private void markCompletedWithRetry(
+            UUID actorId, String idempotencyKey, UUID claimToken, int httpStatus, String snapshotJson) {
         try {
-            idempotencyService.markCompleted(actorId, idempotencyKey, httpStatus, snapshotJson);
+            idempotencyService.markCompleted(actorId, idempotencyKey, claimToken, httpStatus, snapshotJson);
         } catch (TransientDataAccessException | DataAccessResourceFailureException ex) {
-            idempotencyService.markCompleted(actorId, idempotencyKey, httpStatus, snapshotJson);
+            idempotencyService.markCompleted(actorId, idempotencyKey, claimToken, httpStatus, snapshotJson);
         }
     }
 

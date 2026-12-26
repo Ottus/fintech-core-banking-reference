@@ -42,23 +42,25 @@ public class IdempotencyService {
         Instant now = Instant.now();
         Instant pendingExpiresAt = now.plus(PENDING_LEASE);
         Instant expiresAt = now.plus(RECORD_RETENTION);
+        UUID claimToken = UUID.randomUUID();
 
         int inserted = jdbcTemplate.update("""
                 INSERT INTO transfer.idempotency_records (
-                    id, actor_id, idempotency_key, request_hash, status, pending_expires_at, expires_at, created_at
-                ) VALUES (?, ?, ?, ?, 'PENDING', ?, ?, ?)
+                    id, actor_id, idempotency_key, request_hash, status, claim_token, pending_expires_at, expires_at, created_at
+                ) VALUES (?, ?, ?, ?, 'PENDING', ?, ?, ?, ?)
                 ON CONFLICT (actor_id, idempotency_key) DO NOTHING
                 """,
                 UUID.randomUUID(),
                 actorId,
                 idempotencyKey,
                 requestHash,
+                claimToken,
                 Timestamp.from(pendingExpiresAt),
                 Timestamp.from(expiresAt),
                 Timestamp.from(now));
 
         if (inserted == 1) {
-            return ClaimResult.claimed();
+            return ClaimResult.claimed(claimToken);
         }
 
         ExistingRecord existing = jdbcTemplate.queryForObject("""
@@ -94,12 +96,13 @@ public class IdempotencyService {
         }
 
         if (existing.status() == IdempotencyStatus.RETRYABLE || existing.leaseExpired()) {
+            // Never allow swapping the request payload on the same Idempotency-Key across retries/lease recovery.
+            if (!hashMatches(existing.requestHash(), requestHash)) {
+                throw new IdempotencyConflictException("Idempotency-Key reused with different request payload");
+            }
             Optional<TransferEntity> committedTransfer =
                     transferRepository.findByActorIdAndIdempotencyKey(actorId, idempotencyKey);
             if (committedTransfer.isPresent()) {
-                if (!hashMatches(existing.requestHash(), requestHash)) {
-                    throw new IdempotencyConflictException("Idempotency-Key reused with different request payload");
-                }
                 TransferEntity transfer = committedTransfer.get();
                 TransferResponse reconstructed = TransferResponse.fromEntity(transfer);
                 int httpStatus = transfer.getTransferType() == TransferType.INTERNAL
@@ -111,6 +114,7 @@ public class IdempotencyService {
                            SET status = 'COMPLETED',
                                http_status = ?,
                                response_snapshot = CAST(? AS jsonb),
+                               claim_token = NULL,
                                pending_expires_at = NULL
                          WHERE id = ?
                         """,
@@ -122,70 +126,82 @@ public class IdempotencyService {
 
             jdbcTemplate.update("""
                     UPDATE transfer.idempotency_records
-                       SET request_hash = ?,
-                           status = 'PENDING',
+                       SET status = 'PENDING',
                            http_status = NULL,
                            response_snapshot = NULL,
+                           claim_token = ?,
                            pending_expires_at = ?,
                            expires_at = ?
                      WHERE id = ?
                     """,
-                    requestHash,
+                    claimToken,
                     Timestamp.from(pendingExpiresAt),
                     Timestamp.from(expiresAt),
                     existing.id());
-            return ClaimResult.claimed();
+            return ClaimResult.claimed(claimToken);
         }
 
         throw new IdempotencyConflictException("Request with this Idempotency-Key is currently in progress");
     }
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
-    public void markCompleted(UUID actorId, String idempotencyKey, int httpStatus, String snapshotJson) {
+    public void markCompleted(UUID actorId, String idempotencyKey, UUID claimToken, int httpStatus, String snapshotJson) {
+        // Fencing token check prevents a stale paused worker from overwriting a newer claim holder.
         jdbcTemplate.update("""
                 UPDATE transfer.idempotency_records
                    SET status = 'COMPLETED',
                        http_status = ?,
                        response_snapshot = CAST(? AS jsonb),
+                       claim_token = NULL,
                        pending_expires_at = NULL
                  WHERE actor_id = ?
                    AND idempotency_key = ?
+                   AND status = 'PENDING'
+                   AND claim_token = ?
                 """,
                 httpStatus,
                 snapshotJson,
                 actorId,
-                idempotencyKey);
+                idempotencyKey,
+                claimToken);
     }
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
-    public void markFailedTerminal(UUID actorId, String idempotencyKey, int httpStatus, String snapshotJson) {
+    public void markFailedTerminal(UUID actorId, String idempotencyKey, UUID claimToken, int httpStatus, String snapshotJson) {
         jdbcTemplate.update("""
                 UPDATE transfer.idempotency_records
                    SET status = 'FAILED',
                        http_status = ?,
                        response_snapshot = CAST(? AS jsonb),
+                       claim_token = NULL,
                        pending_expires_at = NULL
                  WHERE actor_id = ?
                    AND idempotency_key = ?
+                   AND status = 'PENDING'
+                   AND claim_token = ?
                 """,
                 httpStatus,
                 snapshotJson,
                 actorId,
-                idempotencyKey);
+                idempotencyKey,
+                claimToken);
     }
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
-    public void releaseRetryableClaim(UUID actorId, String idempotencyKey) {
+    public void releaseRetryableClaim(UUID actorId, String idempotencyKey, UUID claimToken) {
         jdbcTemplate.update("""
                 UPDATE transfer.idempotency_records
                    SET status = 'RETRYABLE',
+                       claim_token = NULL,
                        pending_expires_at = now()
                  WHERE actor_id = ?
                    AND idempotency_key = ?
                    AND status = 'PENDING'
+                   AND claim_token = ?
                 """,
                 actorId,
-                idempotencyKey);
+                idempotencyKey,
+                claimToken);
     }
 
     private static boolean hashMatches(String expectedHash, String actualHash) {
@@ -194,13 +210,13 @@ public class IdempotencyService {
                 actualHash.getBytes(StandardCharsets.UTF_8));
     }
 
-    public record ClaimResult(boolean replay, Integer httpStatus, String responseSnapshot) {
-        public static ClaimResult claimed() {
-            return new ClaimResult(false, null, null);
+    public record ClaimResult(boolean replay, UUID claimToken, Integer httpStatus, String responseSnapshot) {
+        public static ClaimResult claimed(UUID claimToken) {
+            return new ClaimResult(false, claimToken, null, null);
         }
 
         public static ClaimResult replay(int httpStatus, String responseSnapshot) {
-            return new ClaimResult(true, httpStatus, responseSnapshot);
+            return new ClaimResult(true, null, httpStatus, responseSnapshot);
         }
     }
 

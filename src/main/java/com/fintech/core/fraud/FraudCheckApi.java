@@ -9,4 +9,9 @@ import java.util.UUID;
 public interface FraudCheckApi {
 
     void evaluateTransfer(UUID actorId, KycTier tier, BigDecimal amount, CurrencyCode currency);
+
+    /**
+     * Releases a previously reserved velocity increment when the transfer aborts prior to commit.
+     */
+    void releaseReservation(UUID actorId, BigDecimal amount, CurrencyCode currency);
 }

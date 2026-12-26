@@ -203,6 +203,62 @@ class FraudVelocityFailClosedTest extends IntegrationTestSupport {
         assertThat(alertCount).isGreaterThanOrEqualTo(2);
     }
 
+    @Test
+    void failedInsufficientFundsReleasesRedisVelocityReservation() throws Exception {
+        String password = "StrongPassword123!";
+        String senderEmail = "fraud-rel-" + UUID.randomUUID() + "@fintech.ng";
+        String receiverEmail = "fraud-rel-recv-" + UUID.randomUUID() + "@fintech.ng";
+        String tellerEmail = "fraud-rel-teller-" + UUID.randomUUID() + "@fintech.ng";
+
+        UUID senderId = register(senderEmail, password);
+        UUID receiverId = register(receiverEmail, password);
+        UUID tellerId = register(tellerEmail, password);
+        jdbcTemplate.update("UPDATE auth.app_users SET role = 'TELLER' WHERE id = ?", tellerId);
+
+        String senderToken = login(senderEmail, password);
+        String tellerToken = login(tellerEmail, password);
+
+        long srcWalletId = createWallet(tellerToken, senderId);
+        long dstWalletId = createWallet(tellerToken, receiverId);
+        fundWallet(tellerToken, srcWalletId, "1000.00");
+
+        // Attempt 45000.00 (passes single-tx cap of 50000 and reserves Redis velocity) -> fails 422 in Postgres
+        mockMvc.perform(post("/api/v1/transfers")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + senderToken)
+                        .header("Idempotency-Key", UUID.randomUUID().toString())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "transferType": "INTERNAL",
+                                  "sourceWalletId": %d,
+                                  "destWalletId": %d,
+                                  "amount": 45000.00,
+                                  "currency": "NGN"
+                                }
+                                """.formatted(srcWalletId, dstWalletId)))
+                .andExpect(status().is(422));
+
+        // Compensating Lua release must clear the aborted reservation so a valid 500.00 transfer works and only 500.00 is tracked
+        mockMvc.perform(post("/api/v1/transfers")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + senderToken)
+                        .header("Idempotency-Key", UUID.randomUUID().toString())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "transferType": "INTERNAL",
+                                  "sourceWalletId": %d,
+                                  "destWalletId": %d,
+                                  "amount": 500.00,
+                                  "currency": "NGN"
+                                }
+                                """.formatted(srcWalletId, dstWalletId)))
+                .andExpect(status().isCreated());
+
+        String dailyMinorUnits = stringRedisTemplate.opsForValue()
+                .get("fraud:vel:daily:" + senderId + ":NGN");
+        assertThat(dailyMinorUnits).isEqualTo("50000");
+    }
+
     private UUID register(String email, String password) throws Exception {
         MvcResult res = mockMvc.perform(post("/api/v1/auth/register")
                         .contentType(MediaType.APPLICATION_JSON)

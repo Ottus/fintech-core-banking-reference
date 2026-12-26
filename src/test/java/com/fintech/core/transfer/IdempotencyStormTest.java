@@ -2,6 +2,12 @@ package com.fintech.core.transfer;
 
 import com.fintech.core.IntegrationTestSupport;
 import com.fintech.core.fraud.KillSwitchService;
+import com.fintech.core.shared.CurrencyCode;
+import com.fintech.core.shared.Money;
+import com.fintech.core.transfer.internal.IdempotencyService;
+import com.fintech.core.transfer.internal.RequestHasher;
+import com.fintech.core.transfer.internal.TransferDtos.CreateTransferRequest;
+import com.fintech.core.transfer.internal.TransferType;
 import com.fintech.core.wallet.WalletPublicApi;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -13,6 +19,7 @@ import org.springframework.test.web.servlet.MvcResult;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -43,6 +50,9 @@ class IdempotencyStormTest extends IntegrationTestSupport {
 
     @Autowired
     private KillSwitchService killSwitchService;
+
+    @Autowired
+    private IdempotencyService idempotencyService;
 
     @Test
     void twentyParallelIdenticalRequestsCreateExactlyOneTransferAndTwoLedgerEntries() throws Exception {
@@ -298,6 +308,24 @@ class IdempotencyStormTest extends IntegrationTestSupport {
                 String.class, custAId, retryableKey);
         assertThat(retryStatus).isEqualTo("RETRYABLE");
 
+        // 2b. Swapping payload on a RETRYABLE Idempotency-Key must be rejected with 409 Conflict
+        mockMvc.perform(post("/api/v1/transfers")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + custAToken)
+                        .header("Idempotency-Key", retryableKey)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "transferType":"NIP_OUTBOUND",
+                                  "sourceWalletId":%d,
+                                  "destBankCode":"058",
+                                  "destAccountNumber":"0123456789",
+                                  "nameEnquiryRef":"NEQ-058-0123456789",
+                                  "amount":99.00,
+                                  "currency":"NGN"
+                                }
+                                """.formatted(walletAId)))
+                .andExpect(status().isConflict());
+
         mockMvc.perform(post("/api/v1/transfers")
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + custAToken)
                         .header("Idempotency-Key", retryableKey)
@@ -310,15 +338,60 @@ class IdempotencyStormTest extends IntegrationTestSupport {
                 String.class, custAId, retryableKey);
         assertThat(afterRetryStatus).isEqualTo("COMPLETED");
 
-        // 3. Expired PENDING lease allows safe recovery
+        // 3. Expired PENDING lease with matching payload hash recovers; stale fencing token cannot overwrite it
         String expiredKey = UUID.randomUUID().toString();
+        String expiredPayloadHash = RequestHasher.hash(
+                custAId,
+                new CreateTransferRequest(
+                        TransferType.INTERNAL,
+                        walletAId,
+                        walletBId,
+                        null,
+                        null,
+                        null,
+                        new BigDecimal("25.00"),
+                        CurrencyCode.NGN,
+                        null),
+                Money.ofPositive("25.00", CurrencyCode.NGN));
+        UUID staleToken = UUID.randomUUID();
+        UUID activeToken = UUID.randomUUID();
         jdbcTemplate.update("""
                 INSERT INTO transfer.idempotency_records (
-                    id, actor_id, idempotency_key, request_hash, status, pending_expires_at, expires_at, created_at
+                    id, actor_id, idempotency_key, request_hash, status, claim_token, pending_expires_at, expires_at, created_at
                 ) VALUES (
-                    ?, ?, ?, repeat('a', 64), 'PENDING', now() - interval '2 minutes', now() + interval '1 day', now() - interval '3 minutes'
+                    ?, ?, ?, ?, 'PENDING', ?, now() + interval '2 minutes', now() + interval '1 day', now() - interval '3 minutes'
                 )
-                """, UUID.randomUUID(), custAId, expiredKey);
+                """, UUID.randomUUID(), custAId, expiredKey, expiredPayloadHash, activeToken);
+
+        // Stale paused worker attempting to release/fail/complete with old claim_token must have zero effect
+        idempotencyService.releaseRetryableClaim(custAId, expiredKey, staleToken);
+        idempotencyService.markFailedTerminal(custAId, expiredKey, staleToken, 422, "{}");
+        String statusAfterStale = jdbcTemplate.queryForObject(
+                "SELECT status FROM transfer.idempotency_records WHERE actor_id = ? AND idempotency_key = ?",
+                String.class, custAId, expiredKey);
+        assertThat(statusAfterStale).isEqualTo("PENDING");
+
+        jdbcTemplate.update("""
+                UPDATE transfer.idempotency_records
+                   SET pending_expires_at = now() - interval '2 minutes'
+                 WHERE actor_id = ? AND idempotency_key = ?
+                """, custAId, expiredKey);
+
+        // Payload swap on expired PENDING lease must return 409 Conflict
+        mockMvc.perform(post("/api/v1/transfers")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + custAToken)
+                        .header("Idempotency-Key", expiredKey)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "transferType":"INTERNAL",
+                                  "sourceWalletId":%d,
+                                  "destWalletId":%d,
+                                  "amount":99.00,
+                                  "currency":"NGN"
+                                }
+                                """.formatted(walletAId, walletBId)))
+                .andExpect(status().isConflict());
 
         mockMvc.perform(post("/api/v1/transfers")
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + custAToken)

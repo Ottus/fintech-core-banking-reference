@@ -60,6 +60,28 @@ public class RedisVelocityLimiter implements FraudCheckApi {
             return 0
             """, Long.class);
 
+    private static final DefaultRedisScript<Long> RELEASE_VELOCITY_LUA_SCRIPT = new DefaultRedisScript<>("""
+            local countKey = KEYS[1]
+            local amountKey = KEYS[2]
+            local txAmount = tonumber(ARGV[1])
+
+            local currentCount = tonumber(redis.call('GET', countKey) or '0')
+            if currentCount > 1 then
+                redis.call('DECR', countKey)
+            else
+                redis.call('DEL', countKey)
+            end
+
+            local currentAmount = tonumber(redis.call('GET', amountKey) or '0')
+            if currentAmount > txAmount then
+                redis.call('DECRBY', amountKey, txAmount)
+            else
+                redis.call('DEL', amountKey)
+            end
+
+            return 0
+            """, Long.class);
+
     private final VelocityRuleRepository velocityRuleRepository;
     private final AmlAlertRepository amlAlertRepository;
     private final VelocityRedisService velocityRedisService;
@@ -140,6 +162,34 @@ public class RedisVelocityLimiter implements FraudCheckApi {
         }
         if (scriptResult != 0L) {
             throw new ServiceUnavailableException("Unexpected velocity limiter state; failing closed");
+        }
+    }
+
+    @Override
+    public void releaseReservation(UUID actorId, BigDecimal amount, CurrencyCode currency) {
+        if (actorId == null || amount == null || currency == null || amount.signum() <= 0) {
+            return;
+        }
+        long txAmountMinorUnits;
+        try {
+            txAmountMinorUnits = amount.movePointRight(currency.scale()).longValueExact();
+        } catch (ArithmeticException ex) {
+            log.warn("Skipping velocity release due to invalid precision for actor={}",
+                    PiiMasker.sanitizeLog(actorId.toString()));
+            return;
+        }
+        String hourlyKey = "fraud:vel:hourly:" + actorId + ":" + currency.name();
+        String dailyKey = "fraud:vel:daily:" + actorId + ":" + currency.name();
+        try {
+            velocityRedisService.executeReleaseScript(
+                    RELEASE_VELOCITY_LUA_SCRIPT,
+                    List.of(hourlyKey, dailyKey),
+                    String.valueOf(txAmountMinorUnits));
+        } catch (Exception ex) {
+            // Never mask the original transfer error (e.g. 422/400/503) if compensating release fails.
+            log.warn("Failed to release velocity reservation for actor={} reason={}",
+                    PiiMasker.sanitizeLog(actorId.toString()),
+                    PiiMasker.sanitizeLog(ex.getClass().getSimpleName()));
         }
     }
 
